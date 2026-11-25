@@ -340,6 +340,38 @@ impl pm::SleepOps<wmi::Adapter<Self>, wmi::Device<device::BoundInternal>> for Wm
     }
 }
 
+struct AcpiNotifyHandler<'bound> {
+    ec: Arc<ClevoEc<'bound>>,
+    input: Arc<input::SparseInputDevice<'bound>>,
+}
+
+impl acpi::NotifyHandler for AcpiNotifyHandler<'_> {
+    fn notify(&self, event: u32) {
+        let polled = self
+            .ec
+            .backend
+            .query(GetEvent)
+            .inspect_err(|e| {
+                dev_dbg!(
+                    self.ec.backend.as_dev(),
+                    "Error {e:?} reading ACPI EC event.\n"
+                );
+            })
+            .ok();
+        let code = if event == 0x80 {
+            polled.unwrap_or(event)
+        } else {
+            event
+        };
+        handle_ec_event(self.ec.backend.as_dev(), &self.input, code);
+    }
+}
+
+struct AcpiDeviceData<'bound> {
+    _notify: acpi::NotifyGuard<'bound, AcpiNotifyHandler<'bound>>,
+    _device: ClevoDevice<'bound>,
+}
+
 struct AcpiDriver;
 
 kernel::acpi_device_table!(
@@ -350,7 +382,7 @@ kernel::acpi_device_table!(
 
 impl platform::Driver for AcpiDriver {
     type IdInfo = ();
-    type Data<'bound> = ClevoDevice<'bound>;
+    type Data<'bound> = AcpiDeviceData<'bound>;
     const ACPI_ID_TABLE: Option<acpi::IdTable<Self::IdInfo>> = Some(&ACPI_TABLE);
 
     fn probe<'bound>(
@@ -363,12 +395,23 @@ impl platform::Driver for AcpiDriver {
             dev.as_ref(),
             EcInterface::Acpi {
                 dev: dev.as_ref().into(),
-                adev,
+                adev: adev.clone(),
                 dsm_guid,
             },
         )?;
+        let notify = adev.install_notify_handler(
+            dev.as_ref(),
+            acpi::NotifyType::All,
+            AcpiNotifyHandler {
+                ec: device.ec.clone(),
+                input: device.input.clone(),
+            },
+        )?;
         enable_ec_events(dev.as_ref(), &device.ec);
-        Ok(device)
+        Ok(AcpiDeviceData {
+            _notify: notify,
+            _device: device,
+        })
     }
 }
 
