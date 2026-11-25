@@ -4,6 +4,8 @@
 //!
 //! C header: [`include/linux/wmi.h`](srctree/include/linux/wmi.h)
 
+#![expect(missing_docs, reason = "Iterating")]
+
 use crate::{
     bindings,
     device::{
@@ -13,6 +15,7 @@ use crate::{
     device_id::RawDeviceId,
     driver,
     error,
+    macros::vtable,
     prelude::*,
     sync::aref::AlwaysRefCounted,
     types::Opaque,
@@ -48,7 +51,7 @@ pub type Registration<T> = driver::Registration<Adapter<T>>;
 /// # Examples
 ///
 /// ```
-/// # use kernel::{device::Core, prelude::*, wmi};
+/// # use kernel::{device::Core, macros::vtable, prelude::*, wmi};
 /// struct MyDriver;
 ///
 /// kernel::wmi_device_table!(
@@ -56,6 +59,7 @@ pub type Registration<T> = driver::Registration<Adapter<T>>;
 ///     [wmi::DeviceId::new(c"00000000-0000-0000-0000-000000000000")]
 /// );
 ///
+/// #[vtable]
 /// impl wmi::Driver for MyDriver {
 ///     type Data<'bound> = Self;
 ///     const ID_TABLE: wmi::IdTable = &MY_DRIVER_WMI_TABLE;
@@ -67,19 +71,27 @@ pub type Registration<T> = driver::Registration<Adapter<T>>;
 ///     }
 /// }
 /// ```
+#[vtable]
 pub trait Driver: Sized {
     /// The type of the driver's bus device private data.
-    type Data<'bound>: Send + 'bound;
+    type Data<'bound>: Send + Sync + 'bound;
     /// The table of WMI device IDs supported by the driver.
     const ID_TABLE: IdTable;
     /// Provides driver's PM callbacks, if any.
     const DEV_PM_OPS: Option<pm::AdapterOpsRef<'static, Adapter<Self>>> = None;
+    const MIN_EVENT_SIZE: usize = 0;
     /// The `probe` callback is called when the WMI driver is bound to a matching WMI device.
     /// Allocating driver-specific data structures and initializing interfaces to other kernel
     /// subsystems should normally be done in this function.
     fn probe<'bound>(
         dev: &'bound Device<device::Core<'_>>,
     ) -> impl PinInit<Self::Data<'bound>, Error> + 'bound;
+    #[optional]
+    fn notify<'bound>(
+        _dev: &'bound Device<device::Bound>,
+        _data: Pin<&Self::Data<'bound>>,
+        _event_data: &[u8],
+    );
 }
 
 /// Adapter to allow [`Driver`] to be used with [`driver::Registration`].
@@ -113,6 +125,8 @@ unsafe impl<T: Driver> driver::RegistrationOps for Adapter<T> {
             // SAFETY: This callback will only be called with a pointer to a `wmi_device`
             // valid for the lifetime of the callback.
             (*reg.get()).probe = Some(Self::probe_callback);
+            (*reg.get()).notify_new = T::HAS_NOTIFY.then_some(Self::notify_callback);
+            (*reg.get()).min_event_size = T::MIN_EVENT_SIZE;
             // SAFETY: `T::ID_TABLE` is valid for the static lifetime.
             (*reg.get()).id_table = T::ID_TABLE.as_ptr();
             // All new WMI drivers must set `no_singleton = true`, so this is set here
@@ -163,6 +177,35 @@ impl<T: Driver> Adapter<T> {
             wdev.as_ref().set_drvdata(data)?;
             Ok(0)
         })
+    }
+
+    /// # Safety
+    ///
+    /// The caller must pass a valid device pointer while the driver remains bound and
+    /// initialized, and pass a buffer descriptor that is either null or points to readable
+    /// event bytes valid for the entire duration of the callback.
+    unsafe extern "C" fn notify_callback(
+        wdev: *mut bindings::wmi_device,
+        buf: *const bindings::wmi_buffer,
+    ) {
+        // SAFETY: The bus core guarantees the device pointer is valid for the duration of this
+        // callback and addresses the underlying device structure of identical layout.
+        let wdev = unsafe { &*wdev.cast::<Device<device::BoundInternal>>() };
+        // SAFETY: The bus core holds a read lock preventing unbind while invoking notifications
+        // and only triggers them after probing has stored driver data, so the driver private data
+        // remains alive and pinned for the entire callback.
+        let data = unsafe { wdev.as_ref().drvdata_borrow::<T::Data<'_>>() };
+        // SAFETY: The bus core passes either a null descriptor, a zero-length descriptor, or a
+        // valid readable descriptor whose payload pointer addresses at least the stated byte count
+        // for the lifetime of this callback.
+        let event_data = unsafe {
+            if buf.is_null() || (*buf).length == 0 {
+                &[]
+            } else {
+                slice::from_raw_parts((*buf).data.cast::<u8>(), (*buf).length)
+            }
+        };
+        T::notify(wdev, data, event_data);
     }
 }
 

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 
+#![expect(missing_docs, reason = "iterating")]
+
 use crate::{
     bindings,
     error,
@@ -196,9 +198,7 @@ impl<'head, H: BlockingNotifierHandler<D>, D: Sync> BlockingNotifierRegistration
 }
 
 #[pinned_drop]
-impl<H: BlockingNotifierHandler<D>, D: Sync> PinnedDrop
-    for BlockingNotifierRegistration<'_, H, D>
-{
+impl<H: BlockingNotifierHandler<D>, D: Sync> PinnedDrop for BlockingNotifierRegistration<'_, H, D> {
     fn drop(self: Pin<&mut Self>) {
         // SAFETY: `self.nb` was registered on `self.head` during initialization; unregistering
         // acquires `rwsem` write lock and drains all in-flight callbacks before `self.handler`

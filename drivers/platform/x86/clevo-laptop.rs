@@ -127,6 +127,7 @@ struct WmiDriver<'a> {
 
 kernel::wmi_device_table!(WMI_TABLE, [wmi::DeviceId::new(CLEVO_WMI_METHOD_GUID)]);
 
+#[vtable]
 impl wmi::Driver for WmiDriver<'_> {
     type Data<'bound> = WmiDriver<'bound>;
     const ID_TABLE: wmi::IdTable = &WMI_TABLE;
