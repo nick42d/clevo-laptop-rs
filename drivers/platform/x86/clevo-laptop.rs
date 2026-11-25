@@ -358,7 +358,7 @@ impl acpi::NotifyHandler for AcpiNotifyHandler<'_> {
 
 struct AcpiDeviceData<'bound> {
     _notify: acpi::NotifyGuard<'bound, AcpiNotifyHandler<'bound>>,
-    _device: ClevoDevice<'bound>,
+    device: ClevoDevice<'bound>,
 }
 
 struct AcpiDriver;
@@ -369,10 +369,14 @@ kernel::acpi_device_table!(
     [(acpi::DeviceId::new(CLEVO_ACPI_HID), ())]
 );
 
+static ACPI_PM_OPS: platform::PmOps<AcpiDriver> = platform::sleep_pm_ops();
+
 impl platform::Driver for AcpiDriver {
     type IdInfo = ();
     type Data<'bound> = AcpiDeviceData<'bound>;
     const ACPI_ID_TABLE: Option<acpi::IdTable<Self::IdInfo>> = Some(&ACPI_TABLE);
+    const DEV_PM_OPS: Option<pm::AdapterOpsRef<'static, platform::Adapter<Self>>> =
+        Some(ACPI_PM_OPS.pm_ops());
 
     fn probe<'bound>(
         dev: &'bound platform::Device<device::Core<'_>>,
@@ -399,8 +403,22 @@ impl platform::Driver for AcpiDriver {
         enable_ec_events(dev.as_ref(), &device.ec);
         Ok(AcpiDeviceData {
             _notify: notify,
-            _device: device,
+            device,
         })
+    }
+}
+
+#[vtable]
+impl pm::sleep::Ops for AcpiDriver {
+    type Adapter = platform::Adapter<Self>;
+    type DeviceType = platform::Device<device::Bound>;
+
+    fn resume<'bound>(
+        _dev: &'bound Self::DeviceType,
+        data: Pin<&AcpiDeviceData<'bound>>,
+    ) -> Result {
+        data.device.ec.restore();
+        Ok(())
     }
 }
 
