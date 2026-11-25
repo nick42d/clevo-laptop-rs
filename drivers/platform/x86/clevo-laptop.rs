@@ -41,6 +41,7 @@ const CLEVO_EC_CMD_GET_BIOS_FEATURES_1: u8 = 0x52;
 const CLEVO_EC_CMD_GET_BIOS_FEATURES_2: u8 = 0x7A;
 const CLEVO_EC_CMD_SET_KB_WHITE_LEDS: u8 = 0x27;
 const CLEVO_EC_CMD_GET_KB_WHITE_LEDS: u8 = 0x3D;
+const CLEVO_EC_CMD_SET_EVENTS_ENABLED: u8 = 0x46;
 const CLEVO_BIOS_FEATURE_CODE_WHITE_ONLY_KB: u32 = 0x4000_0000;
 const CLEVO_BIOS_FEATURE_CODE_3_ZONE_RGB_KB: u32 = 0x0040_0000;
 const CLEVO_BIOS_FEATURE_CODE_WHITE_ONLY_KB_MAX_5: u32 = 0x4000;
@@ -147,6 +148,10 @@ impl wmi::Driver for WmiDriver<'_> {
                     ),
                 GFP_KERNEL,
             )?;
+
+            if let Err(e) = led_dev.backend.query(SetEventsEnabled) {
+                dev_warn!(dev, "Error {e:?} enabling EC events.\n");
+            }
 
             Ok(try_pin_init!(WmiDriver {
                 _led: LedRegistration::White5Step { _dev: led_dev },
@@ -311,6 +316,8 @@ struct SetWhiteBrightness(Brightness);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct GetWhiteBrightness;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SetEventsEnabled;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct GetSpecs;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct GetBiosFeatures1;
@@ -341,6 +348,18 @@ impl EcQuery for GetWhiteBrightness {
         let (raw, _) = u32::read_from_prefix(output).map_err(|_| ENODATA)?;
         let brightness_u8 = u8::try_from(raw).map_err(|_| EPROTO)?;
         Ok(Brightness::new(brightness_u8))
+    }
+}
+impl EcQuery for SetEventsEnabled {
+    type Output = ();
+    fn cmd(&self) -> u8 {
+        CLEVO_EC_CMD_SET_EVENTS_ENABLED
+    }
+    fn args(&self) -> EcMethodArgs {
+        EcMethodArgs::Scalar(0)
+    }
+    fn deserialize_output(_output: &[u8]) -> Result<Self::Output> {
+        Ok(())
     }
 }
 impl EcQuery for GetBiosFeatures1 {
