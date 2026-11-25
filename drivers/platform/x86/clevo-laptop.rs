@@ -17,6 +17,7 @@ use kernel::{
     device,
     dmi,
     driver,
+    hwmon,
     input,
     led::{
         self,
@@ -72,6 +73,10 @@ const CLEVO_EC_CC4_SUBCMD_FLEXI_READ: u32 = 0x1E;
 const CLEVO_EC_CC4_SUBCMD_FLEXI_WRITE: u8 = 0x1F;
 const CLEVO_EC_CMD_LEGACY_FLEXI_WRITE: u8 = 0x76;
 const CLEVO_EC_CMD_LEGACY_FLEXI_READ: u8 = 0x77;
+const CLEVO_EC_CMD_GET_FANINFO1: u8 = 0x63;
+const CLEVO_EC_CMD_GET_FANINFO2: u8 = 0x64;
+const CLEVO_EC_CMD_GET_FANINFO3: u8 = 0x6E;
+const CLEVO_MAX_FANS: usize = 3;
 const CLEVO_BIOS_FEATURE_CODE_WHITE_ONLY_KB: u32 = 0x4000_0000;
 const CLEVO_BIOS_FEATURE_CODE_3_ZONE_RGB_KB: u32 = 0x0040_0000;
 const CLEVO_BIOS_FEATURE_CODE_WHITE_ONLY_KB_MAX_5: u32 = 0x4000;
@@ -507,11 +512,77 @@ impl acpi::BatteryHookOps for FlexiBatteryHook<'_> {
     }
 }
 
+static CLEVO_HWMON_TEMP_CFG: hwmon::ChannelConfig<3> =
+    hwmon::ChannelConfig::new([hwmon::TempAttr::Input.bit(); 3]);
+static CLEVO_HWMON_PWM_CFG: hwmon::ChannelConfig<3> =
+    hwmon::ChannelConfig::new([hwmon::PwmAttr::Input.bit(); 3]);
+static CLEVO_HWMON_TEMP_INFO: hwmon::ChannelInfo =
+    hwmon::ChannelInfo::new(hwmon::SensorType::Temp, &CLEVO_HWMON_TEMP_CFG);
+static CLEVO_HWMON_PWM_INFO: hwmon::ChannelInfo =
+    hwmon::ChannelInfo::new(hwmon::SensorType::Pwm, &CLEVO_HWMON_PWM_CFG);
+static CLEVO_HWMON_CHANNELS: hwmon::ChannelList<2> =
+    hwmon::ChannelList::new([&CLEVO_HWMON_TEMP_INFO, &CLEVO_HWMON_PWM_INFO]);
+
+struct ClevoHwmon<'bound> {
+    ec: Arc<ClevoEc<'bound>>,
+    present_mask: u8,
+}
+
+#[vtable]
+impl hwmon::ChipOps for ClevoHwmon<'_> {
+    const NAME: &'static CStr = c"clevo_laptop";
+    const CHANNELS: hwmon::ChannelInfoList = CLEVO_HWMON_CHANNELS.as_list();
+
+    fn is_visible(&self, sensor: hwmon::SensorType, attr: u32, channel: usize) -> hwmon::Mode {
+        if channel >= CLEVO_MAX_FANS || (self.present_mask & (1u8 << channel)) == 0 {
+            return hwmon::Mode::NONE;
+        }
+        match sensor {
+            hwmon::SensorType::Temp
+                if hwmon::TempAttr::try_from_raw(attr) == Some(hwmon::TempAttr::Input) =>
+            {
+                hwmon::Mode::RO
+            }
+            hwmon::SensorType::Pwm
+                if hwmon::PwmAttr::try_from_raw(attr) == Some(hwmon::PwmAttr::Input) =>
+            {
+                hwmon::Mode::RO
+            }
+            _ => hwmon::Mode::NONE,
+        }
+    }
+
+    fn read(&self, sensor: hwmon::SensorType, attr: u32, channel: usize) -> Result<c_long> {
+        if channel >= CLEVO_MAX_FANS {
+            return Err(EINVAL);
+        }
+        let ch = u8::try_from(channel).map_err(|_| EINVAL)?;
+        let info = self.ec.backend.query(GetFanInfo(ch))?;
+        match sensor {
+            hwmon::SensorType::Temp
+                if hwmon::TempAttr::try_from_raw(attr) == Some(hwmon::TempAttr::Input) =>
+            {
+                if info.temp_c <= 1 {
+                    return Err(ENODATA);
+                }
+                Ok(c_long::from(info.temp_c) * 1000)
+            }
+            hwmon::SensorType::Pwm
+                if hwmon::PwmAttr::try_from_raw(attr) == Some(hwmon::PwmAttr::Input) =>
+            {
+                Ok(c_long::from(info.duty))
+            }
+            _ => Err(EINVAL),
+        }
+    }
+}
+
 struct ClevoDevice<'bound> {
     ec: Arc<ClevoEc<'bound>>,
     led: Arc<LedRegistration<'bound>>,
     input: Arc<input::SparseInputDevice<'bound>>,
     _battery_hook: Option<acpi::BatteryHook<'bound, FlexiBatteryHook<'bound>>>,
+    _hwmon: Option<hwmon::Device<'bound, ClevoHwmon<'bound>>>,
 }
 
 fn enable_ec_events(dev: &device::Device, ec: &ClevoEc<'_>) {
@@ -597,11 +668,36 @@ fn probe_device<'bound>(
         None
     };
 
+    let mut present_mask = 0u8;
+    for i in 0..CLEVO_MAX_FANS {
+        if let Ok(idx) = u8::try_from(i) {
+            if ec
+                .backend
+                .query(GetFanInfo(idx))
+                .is_ok_and(|info| info.temp_c > 1)
+            {
+                present_mask |= 1u8 << idx;
+            }
+        }
+    }
+    let hwmon = if present_mask != 0 {
+        Some(hwmon::Device::register(
+            dev,
+            Ok::<_, Error>(ClevoHwmon {
+                ec: ec.clone(),
+                present_mask,
+            }),
+        )?)
+    } else {
+        None
+    };
+
     Ok(ClevoDevice {
         ec,
         led,
         input,
         _battery_hook: battery_hook,
+        _hwmon: hwmon,
     })
 }
 
@@ -1264,5 +1360,36 @@ impl EcQuery for LegacyFlexiWriteStatus {
     }
     fn deserialize_output(_output: &[u8]) -> Result<Self::Output> {
         Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FanInfo {
+    duty: u8,
+    temp_c: i8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GetFanInfo(u8);
+
+impl EcQuery for GetFanInfo {
+    type Output = FanInfo;
+    fn cmd(&self) -> u8 {
+        match self.0 {
+            0 => CLEVO_EC_CMD_GET_FANINFO1,
+            1 => CLEVO_EC_CMD_GET_FANINFO2,
+            _ => CLEVO_EC_CMD_GET_FANINFO3,
+        }
+    }
+    fn args(&self) -> Result<EcMethodArgs> {
+        Ok(EcMethodArgs::Scalar(0))
+    }
+    fn deserialize_output(output: &[u8]) -> Result<Self::Output> {
+        let (val, _) = u32::read_from_prefix(output).map_err(|_| ENODATA)?;
+        let bytes = val.to_le_bytes();
+        Ok(FanInfo {
+            duty: bytes[0],
+            temp_c: i8::from_ne_bytes([bytes[2]]),
+        })
     }
 }
