@@ -6,6 +6,12 @@
 
 use core::ops::Deref;
 
+#[cfg(CONFIG_LEDS_BRIGHTNESS_HW_CHANGED)]
+use crate::sync::{
+    new_spinlock_irq,
+    SpinLockIrq, //
+};
+
 use super::*;
 
 /// The led mode for the `struct led_classdev`. Leds with this mode can only have a fixed color.
@@ -25,6 +31,9 @@ pub struct Device<'bound, T: 'bound = ()> {
     ops: T,
     #[pin]
     classdev: Opaque<bindings::led_classdev>,
+    #[cfg(CONFIG_LEDS_BRIGHTNESS_HW_CHANGED)]
+    #[pin]
+    hw_changed: SpinLockIrq<bool>,
     _p: PhantomData<&'bound ()>,
 }
 
@@ -36,6 +45,7 @@ impl<'init, S: DeviceBuilderState> DeviceBuilder<'init, S> {
         ops: impl PinInit<T, Error> + 'init,
     ) -> impl PinInit<Device<'bound, T>, Error> + 'init {
         const_assert!(T::MAX_BRIGHTNESS <= i32::MAX.unsigned_abs() || !T::HAS_BRIGHTNESS_GET);
+        let hw_changed = self.hw_changed;
 
         try_pin_init!(Device {
             ops <- ops,
@@ -55,6 +65,11 @@ impl<'init, S: DeviceBuilderState> DeviceBuilder<'init, S> {
                         max_brightness: T::MAX_BRIGHTNESS,
                         brightness: self.initial_brightness,
                         color: self.color as u32,
+                        flags: if cfg!(CONFIG_LEDS_BRIGHTNESS_HW_CHANGED) && hw_changed {
+                            bindings::LED_BRIGHT_HW_CHANGED
+                        } else {
+                            0
+                        },
                         name: self.name.map_or(core::ptr::null(), CStrExt::as_char_ptr),
                         ..bindings::led_classdev::default()
                     })
@@ -91,12 +106,36 @@ impl<'init, S: DeviceBuilderState> DeviceBuilder<'init, S> {
 
                 Ok::<_, Error>(())
             }),
+            #[cfg(CONFIG_LEDS_BRIGHTNESS_HW_CHANGED)]
+            hw_changed <- new_spinlock_irq!(hw_changed),
             _p: PhantomData,
         })
     }
 }
 
 impl<'bound, T: 'bound> Device<'bound, T> {
+    pub fn notify_brightness_hw_changed(&self, brightness: u32) {
+        #[cfg(CONFIG_LEDS_BRIGHTNESS_HW_CHANGED)]
+        {
+            let active = self.hw_changed.lock();
+            if *active {
+                // SAFETY: The instance owns a registered light emitting diode class device whose
+                // hardware brightness change attribute was created at registration time, holding
+                // the interrupt-safe spinlock prevents device unregistration from freeing that
+                // attribute until this non-sleeping notification completes, and the kernel
+                // notification function is safe to invoke concurrently.
+                unsafe {
+                    bindings::led_classdev_notify_brightness_hw_changed(
+                        self.classdev.get(),
+                        brightness,
+                    );
+                }
+            }
+        }
+        #[cfg(not(CONFIG_LEDS_BRIGHTNESS_HW_CHANGED))]
+        let _ = brightness;
+    }
+
     /// # Safety
     /// `led_cdev` must be a valid pointer to a `led_classdev` embedded within a
     /// `led::Device`.
@@ -222,6 +261,11 @@ impl<'bound, T: 'bound> PinnedDrop for Device<'bound, T> {
             // SAFETY: the reference count of `fwnode` has previously been
             // incremented in `led::DeviceBuilder::build`.
             .map(|fwnode| unsafe { ARef::from_raw(NonNull::from(fwnode)) });
+
+        #[cfg(CONFIG_LEDS_BRIGHTNESS_HW_CHANGED)]
+        {
+            *self.hw_changed.lock() = false;
+        }
 
         // SAFETY: The existence of `self` guarantees that `self.classdev` has previously been
         // successfully registered with `led_classdev_register_ext`.
