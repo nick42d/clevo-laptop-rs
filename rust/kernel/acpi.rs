@@ -341,3 +341,161 @@ pub use acpi_device::{
 pub fn dev_present(_hid: &CStr) -> bool {
     false
 }
+
+#[cfg(all(
+    CONFIG_ACPI,
+    CONFIG_ACPI_BATTERY,
+    CONFIG_POWER_SUPPLY
+))]
+mod acpi_battery_hook {
+    use crate::{
+        bindings,
+        device,
+        error,
+        power_supply::PowerSupply,
+        prelude::*,
+        types::Opaque, //
+    };
+    use core::{
+        marker::PhantomData,
+        pin::Pin, //
+    };
+
+    pub trait BatteryHookOps: Send + Sync {
+        const NAME: &'static CStr;
+
+        fn add_battery(&self, psy: &PowerSupply) -> Result;
+
+        fn remove_battery(&self, psy: &PowerSupply) -> Result;
+    }
+
+    #[pin_data]
+    #[repr(C)]
+    struct BatteryHookInner<T: BatteryHookOps> {
+        #[pin]
+        hook: Opaque<bindings::acpi_battery_hook>,
+        data: T,
+    }
+
+    pub struct BatteryHook<'bound, T: BatteryHookOps + 'bound> {
+        inner: Pin<KBox<BatteryHookInner<T>>>,
+        _p: PhantomData<&'bound ()>,
+    }
+
+    // SAFETY: Owning a registered battery hook transfers exclusive ownership of the pinned native
+    // hook allocation, and unregistering it upon drop synchronizes internally under the battery
+    // subsystem lock so it can safely move across threads.
+    unsafe impl<T: BatteryHookOps> Send for BatteryHook<'_, T> {}
+
+    // SAFETY: Shared references to the battery hook wrapper expose no unsynchronized interior
+    // state and do not allow unsynchronized mutation of the native hook allocation.
+    unsafe impl<T: BatteryHookOps> Sync for BatteryHook<'_, T> {}
+
+    impl<'bound, T: BatteryHookOps + 'bound> BatteryHook<'bound, T> {
+        pub fn register(_dev: &'bound device::Device<device::Bound>, data: T) -> Result<Self> {
+            let inner = KBox::pin_init(
+                try_pin_init!(BatteryHookInner {
+                    hook <- Opaque::ffi_init(|slot: *mut bindings::acpi_battery_hook| {
+                        // SAFETY: The opaque initializer yields a valid aligned writable slot for
+                        // initializing the native battery hook fields and an empty self-linked list
+                        // head before registration exposes the structure.
+                        unsafe {
+                            *slot = bindings::acpi_battery_hook {
+                                name: T::NAME.as_char_ptr(),
+                                add_battery: Some(Self::add_battery_callback),
+                                remove_battery: Some(Self::remove_battery_callback),
+                                list: bindings::list_head {
+                                    next: &raw mut (*slot).list,
+                                    prev: &raw mut (*slot).list,
+                                },
+                            };
+                        }
+                    }),
+                    data,
+                }),
+                GFP_KERNEL,
+            )?;
+            // SAFETY: The native hook descriptor is initialized with valid static name and callback
+            // pointers and a self-linked list head, and remains pinned on the heap while registered
+            // until unregistration runs on drop before freeing.
+            unsafe { bindings::battery_hook_register(inner.hook.get()) };
+            Ok(Self {
+                inner,
+                _p: PhantomData,
+            })
+        }
+
+        /// # Safety
+        ///
+        /// The caller must pass a valid registered power supply pointer and the exact hook pointer
+        /// belonging to a live pinned wrapper allocation while the battery subsystem holds its hook
+        /// synchronization lock.
+        unsafe extern "C" fn add_battery_callback(
+            battery: *mut bindings::power_supply,
+            hook: *mut bindings::acpi_battery_hook,
+        ) -> c_int {
+            // SAFETY: The battery subsystem guarantees a live registered power supply structure for
+            // the duration of this callback while holding its internal hook lock.
+            let psy = unsafe { PowerSupply::from_raw(battery) };
+            // SAFETY: The hook pointer addresses the opaque hook field embedded at its offset inside
+            // our pinned heap allocation, which stays alive and pinned until unregistration finishes.
+            let inner = unsafe {
+                &*crate::container_of!(
+                    hook.cast::<Opaque<bindings::acpi_battery_hook>>(),
+                    BatteryHookInner<T>,
+                    hook
+                )
+            };
+            error::from_result(|| {
+                inner.data.add_battery(psy)?;
+                Ok(0)
+            })
+        }
+
+        /// # Safety
+        ///
+        /// The caller must pass a valid registered power supply pointer and the exact hook pointer
+        /// belonging to a live pinned wrapper allocation while the battery subsystem holds its hook
+        /// synchronization lock.
+        unsafe extern "C" fn remove_battery_callback(
+            battery: *mut bindings::power_supply,
+            hook: *mut bindings::acpi_battery_hook,
+        ) -> c_int {
+            // SAFETY: The battery subsystem guarantees a live registered power supply structure for
+            // the duration of this callback while holding its internal hook lock.
+            let psy = unsafe { PowerSupply::from_raw(battery) };
+            // SAFETY: The hook pointer addresses the opaque hook field embedded at its offset inside
+            // our pinned heap allocation, which stays alive and pinned until unregistration finishes.
+            let inner = unsafe {
+                &*crate::container_of!(
+                    hook.cast::<Opaque<bindings::acpi_battery_hook>>(),
+                    BatteryHookInner<T>,
+                    hook
+                )
+            };
+            error::from_result(|| {
+                inner.data.remove_battery(psy)?;
+                Ok(0)
+            })
+        }
+    }
+
+    impl<T: BatteryHookOps> Drop for BatteryHook<'_, T> {
+        fn drop(&mut self) {
+            // SAFETY: The embedded hook structure was initialized with callback pointers and an
+            // empty or linked list node at the same pinned heap address, and unregistration safely
+            // removes and waits under the battery lock before this allocation is freed.
+            unsafe { bindings::battery_hook_unregister(self.inner.hook.get()) };
+        }
+    }
+}
+
+#[cfg(all(
+    CONFIG_ACPI,
+    CONFIG_ACPI_BATTERY,
+    CONFIG_POWER_SUPPLY
+))]
+pub use acpi_battery_hook::{
+    BatteryHook,
+    BatteryHookOps, //
+};
