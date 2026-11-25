@@ -4,6 +4,8 @@
 //!
 //! C header: [`include/linux/platform_device.h`](srctree/include/linux/platform_device.h)
 
+#[cfg(CONFIG_PM_SLEEP)]
+use crate::pm;
 use crate::{
     acpi,
     bindings,
@@ -22,6 +24,7 @@ use crate::{
         self,
         IrqRequest, //
     },
+    macros::vtable,
     of,
     prelude::*,
     types::Opaque,
@@ -34,6 +37,7 @@ use crate::io::mem::IoRequest;
 use core::{
     marker::PhantomData,
     mem::offset_of,
+    pin::Pin,
     ptr::{
         addr_of_mut,
         NonNull, //
@@ -79,6 +83,10 @@ unsafe impl<T: Driver> driver::RegistrationOps for Adapter<T> {
             (*pdrv.get()).remove = Some(Self::remove_callback);
             (*pdrv.get()).driver.of_match_table = of_table;
             (*pdrv.get()).driver.acpi_match_table = acpi_table;
+            #[cfg(CONFIG_PM_SLEEP)]
+            if let Some(pm_ops) = T::PM_OPS {
+                (*pdrv.get()).driver.pm = pm_ops.raw;
+            }
         }
 
         // SAFETY: `pdrv` is guaranteed to be a valid `DriverType`.
@@ -205,6 +213,82 @@ macro_rules! module_platform_driver {
 ///     }
 /// }
 ///```
+pub struct PmOps<T: ?Sized> {
+    #[cfg(CONFIG_PM_SLEEP)]
+    raw: *const bindings::dev_pm_ops,
+    _phantom: PhantomData<fn(&T)>,
+}
+
+// SAFETY: The wrapped pointer targets an immutable static power management operations table
+// generated for the associated driver type, so moving it across threads cannot race.
+unsafe impl<T: ?Sized> Send for PmOps<T> {}
+
+// SAFETY: Shared references only expose an immutable pointer to a static power management
+// operations table and contain no interior mutability.
+unsafe impl<T: ?Sized> Sync for PmOps<T> {}
+
+#[vtable]
+pub trait SleepOps: Driver + 'static
+where
+    for<'a> Self::Data<'a>: Sync,
+{
+    fn suspend<'bound>(
+        _dev: &'bound Device<device::Bound>,
+        _data: Pin<&Self::Data<'bound>>,
+    ) -> Result {
+        Ok(())
+    }
+
+    fn resume<'bound>(
+        _dev: &'bound Device<device::Bound>,
+        _data: Pin<&Self::Data<'bound>>,
+    ) -> Result {
+        Ok(())
+    }
+}
+
+#[cfg(CONFIG_PM_SLEEP)]
+struct SleepShim<T>(PhantomData<T>);
+
+#[cfg(CONFIG_PM_SLEEP)]
+#[vtable]
+impl<T: SleepOps> pm::SleepOps<Adapter<T>, Device<device::BoundInternal>> for SleepShim<T>
+where
+    for<'a> T::Data<'a>: Sync,
+{
+    fn suspend<'bound>(
+        dev: &'bound Device<device::Bound>,
+        data: Pin<&T::Data<'bound>>,
+    ) -> Result {
+        T::suspend(dev, data)
+    }
+
+    fn resume<'bound>(
+        dev: &'bound Device<device::Bound>,
+        data: Pin<&T::Data<'bound>>,
+    ) -> Result {
+        T::resume(dev, data)
+    }
+}
+
+impl<T: SleepOps> PmOps<T>
+where
+    for<'a> T::Data<'a>: Sync,
+{
+    #[cfg(CONFIG_PM_SLEEP)]
+    const TABLE: pm::SleepTable<Adapter<T>, Device<device::BoundInternal>> =
+        pm::SleepAdapter::<Adapter<T>, Device<device::BoundInternal>, SleepShim<T>>::from_flags(
+            T::HAS_SUSPEND,
+            T::HAS_RESUME,
+        );
+
+    pub const OPS: Self = Self {
+        #[cfg(CONFIG_PM_SLEEP)]
+        raw: Self::TABLE.as_raw(),
+        _phantom: PhantomData,
+    };
+}
+
 pub trait Driver {
     /// The type holding driver private data about each device id supported by the driver.
     // TODO: Use associated_type_defaults once stabilized:
@@ -222,6 +306,8 @@ pub trait Driver {
 
     /// The table of ACPI device ids supported by the driver.
     const ACPI_ID_TABLE: Option<acpi::IdTable<Self::IdInfo>> = None;
+
+    const PM_OPS: Option<PmOps<Self>> = None;
 
     /// Platform driver probe.
     ///
