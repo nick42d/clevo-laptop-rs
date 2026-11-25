@@ -85,6 +85,7 @@
 #include <linux/phy.h>
 #include <linux/pid_namespace.h>
 #include <linux/platform_device.h>
+#include <linux/platform_profile.h>
 #include <linux/pm_opp.h>
 #include <linux/poll.h>
 #include <linux/power_supply.h>

@@ -124,6 +124,8 @@ pub mod page;
 pub mod pci;
 pub mod pid_namespace;
 pub mod platform;
+#[cfg(CONFIG_ACPI_PLATFORM_PROFILE)]
+pub mod platform_profile;
 pub mod pm;
 #[cfg(CONFIG_POWER_SUPPLY)]
 pub mod power_supply;
