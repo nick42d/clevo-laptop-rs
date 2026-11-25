@@ -70,6 +70,7 @@ pub struct DeviceBuilder<'init, S> {
     devicename: Option<&'init CStr>,
     devname_mandatory: bool,
     initial_brightness: u32,
+    hw_changed: bool,
     color: Color,
     _p: PhantomData<S>,
 }
@@ -88,6 +89,7 @@ impl<S: DeviceBuilderState> DeviceBuilder<'static, S> {
             devicename: None,
             devname_mandatory: false,
             initial_brightness: 0,
+            hw_changed: false,
             color: Color::default(),
             _p: PhantomData,
         }
@@ -139,6 +141,11 @@ impl<'init, S: DeviceBuilderState> DeviceBuilder<'init, S> {
     #[inline]
     pub fn color(self, color: Color) -> Self {
         Self { color, ..self }
+    }
+
+    #[inline]
+    pub fn hw_changed(self, hw_changed: bool) -> Self {
+        Self { hw_changed, ..self }
     }
 }
 
