@@ -1066,6 +1066,7 @@ config CLEVO_LAPTOP
 	depends on ACPI_BATTERY
 	depends on ACPI_WMI=y
 	depends on DMI
+	depends on HWMON
 	depends on INPUT=y
 	depends on LEDS_CLASS=y
 	depends on POWER_SUPPLY
@@ -1074,8 +1075,9 @@ config CLEVO_LAPTOP
 	help
 	  This driver provides platform support for Clevo barebones over
 	  ACPI and WMI, including the 5-step white keyboard backlight,
-	  hotkeys, and FlexiCharger battery charge thresholds on supported
-	  boards (e.g. Clevo NLx0AU / Metabox Edge NL57AU).
+	  hotkeys, FlexiCharger battery charge thresholds, and fan/temp
+	  monitoring via hwmon on supported boards (e.g. Clevo NLx0AU /
+	  Metabox Edge NL57AU).
 
 	  To compile this driver as a module, choose M here: the module
 	  will be called clevo-laptop.
