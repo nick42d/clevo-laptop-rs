@@ -4,6 +4,8 @@
 //!
 //! C header: [`include/linux/wmi.h`](srctree/include/linux/wmi.h)
 
+#[cfg(CONFIG_PM_SLEEP)]
+use crate::pm;
 use crate::{
     bindings,
     device,
@@ -19,6 +21,7 @@ use crate::{
 use core::{
     marker::PhantomData,
     ops::Deref,
+    pin::Pin,
     ptr::NonNull,
     slice, //
 };
@@ -134,7 +137,7 @@ unsafe impl<T: Driver> driver::RegistrationOps for Adapter<T> {
             // kernel config.
             #[cfg(CONFIG_PM_SLEEP)]
             if T::HAS_SUSPEND || T::HAS_RESUME {
-                (*reg.get()).driver.pm = &Self::PM_OPS;
+                (*reg.get()).driver.pm = Self::PM_OPS.as_raw();
             }
         }
 
@@ -201,76 +204,32 @@ impl<T: Driver> Adapter<T> {
         T::notify(wdev, data, event_data);
     }
 
-    // Power management operation tables only exist when sleep support is enabled in the kernel
-    // config.
     #[cfg(CONFIG_PM_SLEEP)]
-    const PM_OPS: bindings::dev_pm_ops = {
-        let suspend = if T::HAS_SUSPEND {
-            Some(Self::suspend_callback as unsafe extern "C" fn(*mut bindings::device) -> c_int)
-        } else {
-            None
-        };
-        let resume = if T::HAS_RESUME {
-            Some(Self::resume_callback as unsafe extern "C" fn(*mut bindings::device) -> c_int)
-        } else {
-            None
-        };
-        bindings::dev_pm_ops {
-            suspend,
-            resume,
-            freeze: suspend,
-            thaw: resume,
-            poweroff: suspend,
-            restore: resume,
-            ..pin_init::zeroed()
-        }
-    };
+    const PM_OPS: pm::SleepTable<Self, Device<device::BoundInternal>> =
+        pm::SleepAdapter::<Self, Device<device::BoundInternal>, SleepShim<T>>::from_flags(
+            T::HAS_SUSPEND,
+            T::HAS_RESUME,
+        );
+}
 
-    /// # Safety
-    ///
-    /// The caller must pass a valid generic device pointer embedded within a bound bus device whose
-    /// driver private data remains initialized and alive for the duration of the call.
-    #[cfg(CONFIG_PM_SLEEP)]
-    unsafe fn sleep_callback(dev: *mut bindings::device, is_resume: bool) -> c_int {
-        // SAFETY: The power management core guarantees that the device pointer addresses the
-        // embedded generic device field of a live bus device for the duration of this callback.
-        let wdev_ptr = unsafe { crate::container_of!(dev, bindings::wmi_device, dev) };
-        // SAFETY: The enclosing bus device is valid and has identical layout to its wrapper type
-        // for the lifetime of this callback.
-        let wdev = unsafe { &*wdev_ptr.cast::<Device<device::BoundInternal>>() };
-        // SAFETY: Power management only invokes sleep callbacks while the device is bound and
-        // serialized against unbinding, so driver private data initialized in probe is still valid.
-        let data = unsafe { wdev.as_ref().drvdata_borrow::<T::Data<'_>>() };
-        error::from_result(|| {
-            if is_resume {
-                T::resume(wdev, data)?;
-            } else {
-                T::suspend(wdev, data)?;
-            }
-            Ok(0)
-        })
+#[cfg(CONFIG_PM_SLEEP)]
+struct SleepShim<T>(PhantomData<T>);
+
+#[cfg(CONFIG_PM_SLEEP)]
+#[vtable]
+impl<T: Driver> pm::SleepOps<Adapter<T>, Device<device::BoundInternal>> for SleepShim<T> {
+    fn suspend<'bound>(
+        wdev: &'bound Device<device::Bound>,
+        data: Pin<&T::Data<'bound>>,
+    ) -> Result {
+        T::suspend(wdev, data)
     }
 
-    /// # Safety
-    ///
-    /// The caller must pass a valid generic device pointer embedded within a bound bus device whose
-    /// driver private data remains initialized and alive for the duration of the call.
-    #[cfg(CONFIG_PM_SLEEP)]
-    unsafe extern "C" fn suspend_callback(dev: *mut bindings::device) -> c_int {
-        // SAFETY: The caller guarantees the same preconditions required by the shared sleep
-        // callback helper.
-        unsafe { Self::sleep_callback(dev, false) }
-    }
-
-    /// # Safety
-    ///
-    /// The caller must pass a valid generic device pointer embedded within a bound bus device whose
-    /// driver private data remains initialized and alive for the duration of the call.
-    #[cfg(CONFIG_PM_SLEEP)]
-    unsafe extern "C" fn resume_callback(dev: *mut bindings::device) -> c_int {
-        // SAFETY: The caller guarantees the same preconditions required by the shared sleep
-        // callback helper.
-        unsafe { Self::sleep_callback(dev, true) }
+    fn resume<'bound>(
+        wdev: &'bound Device<device::Bound>,
+        data: Pin<&T::Data<'bound>>,
+    ) -> Result {
+        T::resume(wdev, data)
     }
 }
 
