@@ -9,6 +9,8 @@
 //!
 //! Inspired by Tuxedo Computers' drivers.
 
+use core::f32::MAX_10_EXP;
+
 use kernel::{
     self,
     device,
@@ -38,6 +40,7 @@ const CLEVO_EC_CMD_GET_SPECS: u8 = 0x0D;
 const CLEVO_EC_CMD_GET_BIOS_FEATURES_1: u8 = 0x52;
 const CLEVO_EC_CMD_GET_BIOS_FEATURES_2: u8 = 0x7A;
 const CLEVO_EC_CMD_SET_KB_WHITE_LEDS: u8 = 0x27;
+const CLEVO_EC_CMD_GET_KB_WHITE_LEDS: u8 = 0x3D;
 const CLEVO_BIOS_FEATURE_CODE_WHITE_ONLY_KB: u32 = 0x4000_0000;
 const CLEVO_BIOS_FEATURE_CODE_3_ZONE_RGB_KB: u32 = 0x0040_0000;
 const CLEVO_BIOS_FEATURE_CODE_WHITE_ONLY_KB_MAX_5: u32 = 0x4000;
@@ -118,17 +121,25 @@ impl wmi::Driver for WmiDriver<'_> {
                 return Err(ENODEV);
             }
 
-            if let Err(e) = backend.query(SetWhiteBrightness(Brightness::OFF)) {
-                dev_dbg!(
-                    dev,
-                    "Error {e:?} setting keyboard brightness on initialization.\n"
-                );
-            }
+            let initial_brightness = backend
+                .query(GetWhiteBrightness)
+                .and_then(|b| (b <= Brightness::MAX_WHITE_5).then_some(b).ok_or(ERANGE))
+                .unwrap_or_else(|e| {
+                    dev_warn!(
+                        dev,
+                        "Error {e:?} reading keyboard brightness on initialization.\n"
+                    );
+                    if let Err(err) = backend.query(SetWhiteBrightness(Brightness::OFF)) {
+                        dev_dbg!(dev, "Error {err:?} resetting keyboard brightness.\n");
+                    }
+                    Brightness::OFF
+                });
 
             let led_dev = KBox::pin_init(
                 led::DeviceBuilder::new()
                     .name(c"white:kbd_backlight")
                     .color(led::Color::White)
+                    .initial_brightness(initial_brightness.raw().into())
                     .build(
                         dev.as_ref(),
                         try_pin_init!(FixedColorLedOperations { backend }),
@@ -244,7 +255,6 @@ impl<'a> EcInterface<'a> {
     }
 }
 
-/// Keyboard backlight brightness level.
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Copy, Clone)]
 struct Brightness(u8);
 impl Brightness {
@@ -298,6 +308,8 @@ impl EcMethodArgs {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SetWhiteBrightness(Brightness);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GetWhiteBrightness;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct GetSpecs;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct GetBiosFeatures1;
@@ -314,6 +326,20 @@ impl EcQuery for SetWhiteBrightness {
     }
     fn deserialize_output(_output: &[u8]) -> Result<Self::Output> {
         Ok(())
+    }
+}
+impl EcQuery for GetWhiteBrightness {
+    type Output = Brightness;
+    fn cmd(&self) -> u8 {
+        CLEVO_EC_CMD_GET_KB_WHITE_LEDS
+    }
+    fn args(&self) -> EcMethodArgs {
+        EcMethodArgs::Scalar(0)
+    }
+    fn deserialize_output(output: &[u8]) -> Result<Self::Output> {
+        let (raw, _) = u32::read_from_prefix(output).map_err(|_| ENODATA)?;
+        let brightness_u8 = u8::try_from(raw).map_err(|_| EPROTO)?;
+        Ok(Brightness::new(brightness_u8))
     }
 }
 impl EcQuery for GetBiosFeatures1 {
