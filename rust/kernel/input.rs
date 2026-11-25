@@ -11,6 +11,141 @@ use core::{
     ptr::NonNull, //
 };
 
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyCode(u16);
+
+impl KeyCode {
+    pub const PROG1: Self = Self::from_raw(bindings::KEY_PROG1 as u16);
+    pub const F21: Self = Self::from_raw(bindings::KEY_F21 as u16);
+    pub const KBDILLUMTOGGLE: Self = Self::from_raw(bindings::KEY_KBDILLUMTOGGLE as u16);
+    pub const KBDILLUMDOWN: Self = Self::from_raw(bindings::KEY_KBDILLUMDOWN as u16);
+    pub const KBDILLUMUP: Self = Self::from_raw(bindings::KEY_KBDILLUMUP as u16);
+    pub const RFKILL: Self = Self::from_raw(bindings::KEY_RFKILL as u16);
+    pub const UNKNOWN: Self = Self::from_raw(bindings::KEY_UNKNOWN as u16);
+
+    pub const fn from_raw(code: u16) -> Self {
+        Self(code)
+    }
+
+    pub const fn raw(self) -> u16 {
+        self.0
+    }
+}
+
+#[cfg(CONFIG_INPUT_SPARSEKMAP)]
+mod sparse {
+    use super::*;
+    use crate::sync::{
+        new_spinlock_irq,
+        SpinLockIrq, //
+    };
+    use core::ops::Deref;
+
+    #[repr(transparent)]
+    #[derive(Clone, Copy)]
+    pub struct KeyEntry(bindings::key_entry);
+
+    impl KeyEntry {
+        pub const fn key(code: u32, keycode: KeyCode) -> Self {
+            let mut entry: bindings::key_entry = pin_init::zeroed();
+            entry.type_ = bindings::KE_KEY as c_int;
+            entry.code = code;
+            entry.__bindgen_anon_1.keycode = keycode.raw();
+            Self(entry)
+        }
+
+        pub const fn ignore(code: u32) -> Self {
+            let mut entry: bindings::key_entry = pin_init::zeroed();
+            entry.type_ = bindings::KE_IGNORE as c_int;
+            entry.code = code;
+            Self(entry)
+        }
+
+        const fn end() -> Self {
+            let mut entry: bindings::key_entry = pin_init::zeroed();
+            entry.type_ = bindings::KE_END as c_int;
+            Self(entry)
+        }
+    }
+
+    #[repr(C)]
+    pub struct Keymap<const N: usize> {
+        entries: [KeyEntry; N],
+        sentinel: KeyEntry,
+    }
+
+    impl<const N: usize> Keymap<N> {
+        pub const fn new(entries: [KeyEntry; N]) -> Self {
+            Self {
+                entries,
+                sentinel: KeyEntry::end(),
+            }
+        }
+    }
+
+    pub struct SparseBuilder(pub(super) Builder);
+
+    impl SparseBuilder {
+        pub fn register<'bound>(
+            self,
+            parent: &'bound device::Device<device::Bound>,
+        ) -> impl PinInit<SparseInputDevice<'bound>, Error> + 'bound {
+            pin_init::pin_init_scope(move || {
+                let dev = self.0.register_raw(parent)?;
+                Ok(try_pin_init!(SparseInputDevice {
+                    dev,
+                    lock <- new_spinlock_irq!(()),
+                }))
+            })
+        }
+    }
+
+    #[pin_data]
+    pub struct SparseInputDevice<'bound> {
+        dev: InputDevice<'bound>,
+        #[pin]
+        lock: SpinLockIrq<()>,
+    }
+
+    impl<'bound> Deref for SparseInputDevice<'bound> {
+        type Target = InputDevice<'bound>;
+
+        fn deref(&self) -> &Self::Target {
+            &self.dev
+        }
+    }
+
+    impl SparseInputDevice<'_> {
+        pub fn report_event<const AUTORELEASE: bool>(&self, code: u32, value: u32) -> bool {
+            let _guard = self.lock.lock();
+            // SAFETY: This wrapper holds a valid registered input device with a sparse keymap
+            // installed at registration, and holding the interrupt-safe spinlock serializes lookup
+            // and reporting across concurrent callers.
+            let entry = unsafe {
+                bindings::sparse_keymap_entry_from_scancode(self.dev.dev.as_ptr(), code)
+            };
+            if entry.is_null() {
+                return false;
+            }
+            // SAFETY: The entry pointer was returned non-null by the scancode lookup above on this
+            // live registered input device while the reporting spinlock remains held for the frame.
+            unsafe {
+                bindings::sparse_keymap_report_entry(
+                    self.dev.dev.as_ptr(),
+                    entry,
+                    value,
+                    AUTORELEASE,
+                )
+            };
+            true
+        }
+    }
+}
+
+#[cfg(CONFIG_INPUT_SPARSEKMAP)]
+pub use sparse::{KeyEntry, Keymap, SparseBuilder, SparseInputDevice};
+
 #[repr(u16)]
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,6 +199,16 @@ impl Builder {
     pub fn set_capability(&mut self, ev_type: EventType, code: u32) {
         // SAFETY: The input device pointer is valid and exclusively owned by this builder.
         unsafe { bindings::input_set_capability(self.dev.as_ptr(), ev_type as u32, code) };
+    }
+
+    #[cfg(CONFIG_INPUT_SPARSEKMAP)]
+    pub fn setup_sparse_keymap<const N: usize>(self, map: &Keymap<N>) -> Result<SparseBuilder> {
+        // SAFETY: The input device pointer is valid and exclusively owned by this builder, and the
+        // compile-time keymap wrapper guarantees a terminating sentinel entry at the end.
+        to_result(unsafe {
+            bindings::sparse_keymap_setup(self.dev.as_ptr(), (&raw const *map).cast(), None)
+        })?;
+        Ok(SparseBuilder(self))
     }
 
     pub fn register<'bound>(
