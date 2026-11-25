@@ -122,6 +122,8 @@ pub mod page;
 pub mod pci;
 pub mod pid_namespace;
 pub mod platform;
+#[cfg(CONFIG_POWER_SUPPLY)]
+pub mod power_supply;
 pub mod prelude;
 pub mod print;
 pub mod processor;
