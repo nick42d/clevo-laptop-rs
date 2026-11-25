@@ -66,6 +66,7 @@
 #include <linux/fs.h>
 #include <linux/i2c.h>
 #include <linux/input.h>
+#include <linux/input/sparse-keymap.h>
 #include <linux/interrupt.h>
 #include <linux/io-pgtable.h>
 #include <linux/ioport.h>
