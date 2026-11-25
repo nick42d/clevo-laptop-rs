@@ -113,6 +113,19 @@ struct ClevoEc<'bound> {
     brightness: Atomic<Brightness>,
 }
 
+impl ClevoEc<'_> {
+    fn restore(&self) {
+        let dev = self.backend.as_dev();
+        if let Err(e) = self.backend.query(SetEventsEnabled) {
+            dev_warn!(dev, "Error {e:?} enabling EC events on resume.\n");
+        }
+        let brightness = self.brightness.load(Relaxed);
+        if let Err(e) = self.backend.query(SetWhiteBrightness(brightness)) {
+            dev_warn!(dev, "Error {e:?} restoring keyboard brightness on resume.\n");
+        }
+    }
+}
+
 struct WmiEventHandler<'bound> {
     ec: Arc<ClevoEc<'bound>>,
     input: Arc<input::SparseInputDevice<'bound>>,
@@ -349,7 +362,7 @@ impl acpi::NotifyHandler for AcpiNotifyHandler<'_> {
 
 struct AcpiDeviceData<'bound> {
     _notify: acpi::NotifyGuard<'bound, AcpiNotifyHandler<'bound>>,
-    _device: ClevoDevice<'bound>,
+    device: ClevoDevice<'bound>,
 }
 
 struct AcpiDriver;
@@ -364,6 +377,7 @@ impl platform::Driver for AcpiDriver {
     type IdInfo = ();
     type Data<'bound> = AcpiDeviceData<'bound>;
     const ACPI_ID_TABLE: Option<acpi::IdTable<Self::IdInfo>> = Some(&ACPI_TABLE);
+    const PM_OPS: Option<platform::PmOps<Self>> = Some(platform::PmOps::OPS);
 
     fn probe<'bound>(
         dev: &'bound platform::Device<device::Core<'_>>,
@@ -390,8 +404,19 @@ impl platform::Driver for AcpiDriver {
         enable_ec_events(dev.as_ref(), &device.ec);
         Ok(AcpiDeviceData {
             _notify: notify,
-            _device: device,
+            device,
         })
+    }
+}
+
+#[vtable]
+impl platform::SleepOps for AcpiDriver {
+    fn resume<'bound>(
+        _dev: &'bound platform::Device<device::Bound>,
+        data: Pin<&<Self as platform::Driver>::Data<'bound>>,
+    ) -> Result {
+        data.device.ec.restore();
+        Ok(())
     }
 }
 
