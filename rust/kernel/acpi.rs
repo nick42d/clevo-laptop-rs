@@ -161,6 +161,57 @@ mod acpi_device {
         }
     }
 
+    #[repr(u32)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum NotifyType {
+        System = bindings::ACPI_SYSTEM_NOTIFY,
+        Device = bindings::ACPI_DEVICE_NOTIFY,
+        All = bindings::ACPI_ALL_NOTIFY,
+    }
+
+    pub trait NotifyHandler: Send + Sync {
+        fn notify(&self, event: u32);
+    }
+
+    pub struct NotifyGuard<'bound, H: NotifyHandler + 'bound> {
+        adev: ARef<Device>,
+        notify_type: NotifyType,
+        _handler: Pin<KBox<H>>,
+        _p: PhantomData<&'bound ()>,
+    }
+
+    impl<'bound, H: NotifyHandler + 'bound> NotifyGuard<'bound, H> {
+        /// # Safety
+        ///
+        /// The firmware subsystem must pass the exact handler pointer provided at installation,
+        /// and the pointed allocation must remain alive and immovable until removal completes and
+        /// drains all pending notifications.
+        unsafe extern "C" fn notify_callback(
+            _handle: bindings::acpi_handle,
+            event: u32,
+            context: *mut c_void,
+        ) {
+            // SAFETY: The firmware subsystem passes back the pinned heap pointer supplied during
+            // installation, and dropping the guard removes and drains callbacks before freeing.
+            let handler = unsafe { &*context.cast::<H>() };
+            handler.notify(event);
+        }
+    }
+
+    impl<H: NotifyHandler> Drop for NotifyGuard<'_, H> {
+        fn drop(&mut self) {
+            // SAFETY: The firmware device reference is live and the installed handler is removed
+            // and waited to drain before the pinned heap handler is dropped after this destructor.
+            unsafe {
+                bindings::acpi_dev_remove_notify_handler(
+                    self.adev.as_raw(),
+                    self.notify_type as u32,
+                    Some(Self::notify_callback),
+                );
+            }
+        }
+    }
+
     #[repr(transparent)]
     pub struct Device(Opaque<bindings::acpi_device>);
 
@@ -239,6 +290,32 @@ mod acpi_device {
             let ptr = NonNull::new(raw_out).ok_or(EIO)?;
             Ok(OwnedObject(ptr))
         }
+
+        pub fn install_notify_handler<'bound, H: NotifyHandler + 'bound>(
+            &self,
+            _dev: &'bound device::Device<device::Bound>,
+            notify_type: NotifyType,
+            handler: H,
+        ) -> Result<NotifyGuard<'bound, H>> {
+            let boxed: Pin<KBox<H>> = KBox::pin_init(Ok::<_, Error>(handler), GFP_KERNEL)?;
+            let context = (&raw const *boxed).cast_mut().cast::<c_void>();
+            // SAFETY: The firmware device is valid and stays alive via a retained reference, and
+            // the pinned heap handler stays at a fixed address until removal drains callbacks.
+            to_result(unsafe {
+                bindings::acpi_dev_install_notify_handler(
+                    self.as_raw(),
+                    notify_type as u32,
+                    Some(NotifyGuard::<'bound, H>::notify_callback),
+                    context,
+                )
+            })?;
+            Ok(NotifyGuard {
+                adev: self.into(),
+                notify_type,
+                _handler: boxed,
+                _p: PhantomData,
+            })
+        }
     }
 
     pub fn dev_present(hid: &CStr) -> bool {
@@ -249,7 +326,16 @@ mod acpi_device {
 }
 
 #[cfg(CONFIG_ACPI)]
-pub use acpi_device::{dev_present, Device, Guid, Object, OwnedObject};
+pub use acpi_device::{
+    dev_present,
+    Device,
+    Guid,
+    NotifyGuard,
+    NotifyHandler,
+    NotifyType,
+    Object,
+    OwnedObject, //
+};
 
 #[cfg(not(CONFIG_ACPI))]
 pub fn dev_present(_hid: &CStr) -> bool {
