@@ -51,6 +51,17 @@ unsafe impl AlwaysRefCounted for PowerSupply {
 }
 
 impl PowerSupply {
+    /// # Safety
+    ///
+    /// The caller must pass a valid pointer to a registered power supply structure that remains
+    /// alive and valid for the entire lifetime returned.
+    #[cfg(all(CONFIG_ACPI, CONFIG_ACPI_BATTERY))]
+    pub(crate) unsafe fn from_raw<'a>(ptr: *mut bindings::power_supply) -> &'a Self {
+        // SAFETY: The caller guarantees a valid live power supply pointer, and this wrapper is
+        // layout-compatible because it is transparent over that structure.
+        unsafe { &*ptr.cast::<Self>() }
+    }
+
     pub(crate) fn as_raw(&self) -> *mut bindings::power_supply {
         self.0.get()
     }
