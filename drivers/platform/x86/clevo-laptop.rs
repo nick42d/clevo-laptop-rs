@@ -129,6 +129,7 @@ kernel::wmi_device_table!(WMI_TABLE, [wmi::DeviceId::new(CLEVO_WMI_METHOD_GUID)]
 
 static WMI_PM_OPS: wmi::PmOps<WmiDriver<'static>> = wmi::sleep_pm_ops();
 
+#[vtable]
 impl wmi::Driver for WmiDriver<'static> {
     type Data<'bound> = WmiDriver<'bound>;
     const ID_TABLE: wmi::IdTable = &WMI_TABLE;
