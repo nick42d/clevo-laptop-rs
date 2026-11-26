@@ -76,7 +76,13 @@ const CLEVO_EC_CMD_LEGACY_FLEXI_READ: u8 = 0x77;
 const CLEVO_EC_CMD_GET_FANINFO1: u8 = 0x63;
 const CLEVO_EC_CMD_GET_FANINFO2: u8 = 0x64;
 const CLEVO_EC_CMD_GET_FANINFO3: u8 = 0x6E;
+const CLEVO_EC_CMD_SET_FANSPEED_VALUE: u8 = 0x68;
+const CLEVO_EC_CMD_SET_FANSPEED_AUTO: u8 = 0x69;
 const CLEVO_MAX_FANS: usize = 3;
+const CLEVO_FAN_AUTO_ALL: u32 = 0x0F;
+const CLEVO_FAN_MIN_ON_DUTY: u8 = 63;
+const CLEVO_FAN_OFF_THRESHOLD: u8 = 31;
+const CLEVO_FAN_SETTLE_DELAY: Delta = Delta::from_millis(100);
 const CLEVO_BIOS_FEATURE_CODE_WHITE_ONLY_KB: u32 = 0x4000_0000;
 const CLEVO_BIOS_FEATURE_CODE_3_ZONE_RGB_KB: u32 = 0x0040_0000;
 const CLEVO_BIOS_FEATURE_CODE_WHITE_ONLY_KB_MAX_5: u32 = 0x4000;
@@ -215,16 +221,35 @@ struct ClevoEc<'bound> {
     brightness: Atomic<Brightness>,
     #[pin]
     brightness_lock: Mutex<()>,
+    fans_manual: Atomic<u32>,
+    #[pin]
+    fan_lock: Mutex<()>,
     flexi_protocol: Option<FlexiProtocol>,
     #[pin]
     flexi_lock: Mutex<()>,
 }
 
 impl ClevoEc<'_> {
+    fn reset_fans_auto(&self) {
+        let _guard = self.fan_lock.lock();
+        if self.fans_manual.load(Relaxed) != 0 {
+            if let Err(e) = self.backend.query(SetFansAuto(CLEVO_FAN_AUTO_ALL)) {
+                dev_warn!(
+                    self.backend.as_dev(),
+                    "Error {e:?} restoring automatic fan control.\n"
+                );
+            }
+            self.fans_manual.store(0, Relaxed);
+        }
+    }
     fn restore(&self) {
         let dev = self.backend.as_dev();
         if let Err(e) = self.backend.query(SetEventsEnabled) {
             dev_warn!(dev, "Error {e:?} enabling EC events on resume.\n");
+        }
+        {
+            let _fan_guard = self.fan_lock.lock();
+            self.fans_manual.store(0, Relaxed);
         }
         let _guard = self.brightness_lock.lock();
         let brightness = self.brightness.load(Relaxed);
@@ -534,7 +559,7 @@ impl acpi::BatteryHookOps for FlexiBatteryHook<'_> {
 static CLEVO_HWMON_TEMP_CFG: hwmon::ChannelConfig<3> =
     hwmon::ChannelConfig::new([hwmon::TempAttr::Input.bit(); 3]);
 static CLEVO_HWMON_PWM_CFG: hwmon::ChannelConfig<3> =
-    hwmon::ChannelConfig::new([hwmon::PwmAttr::Input.bit(); 3]);
+    hwmon::ChannelConfig::new([hwmon::PwmAttr::Input.bit() | hwmon::PwmAttr::Enable.bit(); 3]);
 static CLEVO_HWMON_TEMP_INFO: hwmon::ChannelInfo =
     hwmon::ChannelInfo::new(hwmon::SensorType::Temp, &CLEVO_HWMON_TEMP_CFG);
 static CLEVO_HWMON_PWM_INFO: hwmon::ChannelInfo =
@@ -542,9 +567,38 @@ static CLEVO_HWMON_PWM_INFO: hwmon::ChannelInfo =
 static CLEVO_HWMON_CHANNELS: hwmon::ChannelList<2> =
     hwmon::ChannelList::new([&CLEVO_HWMON_TEMP_INFO, &CLEVO_HWMON_PWM_INFO]);
 
+fn clamp_fan_duty(duty: u8) -> u8 {
+    if duty < CLEVO_FAN_OFF_THRESHOLD {
+        0
+    } else if duty < CLEVO_FAN_MIN_ON_DUTY {
+        CLEVO_FAN_MIN_ON_DUTY
+    } else {
+        duty
+    }
+}
+
 struct ClevoHwmon<'bound> {
     ec: Arc<ClevoEc<'bound>>,
     present_mask: u8,
+}
+
+impl Drop for ClevoHwmon<'_> {
+    fn drop(&mut self) {
+        self.ec.reset_fans_auto();
+    }
+}
+
+impl ClevoHwmon<'_> {
+    fn read_all_duties(&self) -> Result<[u8; CLEVO_MAX_FANS]> {
+        let mut duties = [0u8; CLEVO_MAX_FANS];
+        for (i, slot) in duties.iter_mut().enumerate() {
+            if (self.present_mask & (1u8 << i)) != 0 {
+                let idx = u8::try_from(i).map_err(|_| EINVAL)?;
+                *slot = self.ec.backend.query(GetFanInfo(idx))?.duty;
+            }
+        }
+        Ok(duties)
+    }
 }
 
 #[vtable]
@@ -562,11 +616,10 @@ impl hwmon::ChipOps for ClevoHwmon<'_> {
             {
                 hwmon::Mode::RO
             }
-            hwmon::SensorType::Pwm
-                if hwmon::PwmAttr::try_from_raw(attr) == Some(hwmon::PwmAttr::Input) =>
-            {
-                hwmon::Mode::RO
-            }
+            hwmon::SensorType::Pwm => match hwmon::PwmAttr::try_from_raw(attr) {
+                Some(hwmon::PwmAttr::Input | hwmon::PwmAttr::Enable) => hwmon::Mode::RW,
+                _ => hwmon::Mode::NONE,
+            },
             _ => hwmon::Mode::NONE,
         }
     }
@@ -575,22 +628,74 @@ impl hwmon::ChipOps for ClevoHwmon<'_> {
         if channel >= CLEVO_MAX_FANS {
             return Err(EINVAL);
         }
-        let ch = u8::try_from(channel).map_err(|_| EINVAL)?;
-        let info = self.ec.backend.query(GetFanInfo(ch))?;
         match sensor {
             hwmon::SensorType::Temp
                 if hwmon::TempAttr::try_from_raw(attr) == Some(hwmon::TempAttr::Input) =>
             {
+                let ch = u8::try_from(channel).map_err(|_| EINVAL)?;
+                let info = self.ec.backend.query(GetFanInfo(ch))?;
                 if info.temp_c <= 1 {
                     return Err(ENODATA);
                 }
                 Ok(c_long::from(info.temp_c) * 1000)
             }
-            hwmon::SensorType::Pwm
-                if hwmon::PwmAttr::try_from_raw(attr) == Some(hwmon::PwmAttr::Input) =>
-            {
-                Ok(c_long::from(info.duty))
+            hwmon::SensorType::Pwm => match hwmon::PwmAttr::try_from_raw(attr) {
+                Some(hwmon::PwmAttr::Input) => {
+                    let ch = u8::try_from(channel).map_err(|_| EINVAL)?;
+                    let info = self.ec.backend.query(GetFanInfo(ch))?;
+                    Ok(c_long::from(info.duty))
+                }
+                Some(hwmon::PwmAttr::Enable) => {
+                    Ok(if self.ec.fans_manual.load(Relaxed) != 0 {
+                        1
+                    } else {
+                        2
+                    })
+                }
+                _ => Err(EINVAL),
+            },
+            _ => Err(EINVAL),
+        }
+    }
+
+    fn write(&self, sensor: hwmon::SensorType, attr: u32, channel: usize, val: c_long) -> Result {
+        if channel >= CLEVO_MAX_FANS || sensor != hwmon::SensorType::Pwm {
+            return Err(EINVAL);
+        }
+        match hwmon::PwmAttr::try_from_raw(attr) {
+            Some(hwmon::PwmAttr::Input) => {
+                let duty = u8::try_from(val).map_err(|_| EINVAL)?;
+                let _guard = self.ec.fan_lock.lock();
+                let mut duties = self.read_all_duties()?;
+                for slot in &mut duties {
+                    *slot = clamp_fan_duty(*slot);
+                }
+                duties[channel] = clamp_fan_duty(duty);
+                self.ec.backend.query(SetFanDuty(duties))?;
+                self.ec.fans_manual.store(1, Relaxed);
+                fsleep(CLEVO_FAN_SETTLE_DELAY);
+                Ok(())
             }
+            Some(hwmon::PwmAttr::Enable) => match val {
+                1 => {
+                    let _guard = self.ec.fan_lock.lock();
+                    let mut duties = self.read_all_duties()?;
+                    for slot in &mut duties {
+                        *slot = clamp_fan_duty(*slot);
+                    }
+                    self.ec.backend.query(SetFanDuty(duties))?;
+                    self.ec.fans_manual.store(1, Relaxed);
+                    fsleep(CLEVO_FAN_SETTLE_DELAY);
+                    Ok(())
+                }
+                2 => {
+                    let _guard = self.ec.fan_lock.lock();
+                    self.ec.backend.query(SetFansAuto(CLEVO_FAN_AUTO_ALL))?;
+                    self.ec.fans_manual.store(0, Relaxed);
+                    Ok(())
+                }
+                _ => Err(EINVAL),
+            },
             _ => Err(EINVAL),
         }
     }
@@ -640,6 +745,8 @@ fn probe_device<'bound>(
             backend,
             brightness: Atomic::new(initial_brightness.raw() as i8),
             brightness_lock <- new_mutex!(()),
+            fans_manual: Atomic::new(0),
+            fan_lock <- new_mutex!(()),
             flexi_protocol,
             flexi_lock <- new_mutex!(()),
         }),
@@ -763,10 +870,21 @@ impl wmi::Driver for WmiDriver {
 
 #[vtable]
 impl pm::SleepOps<wmi::Adapter<Self>, wmi::Device<device::BoundInternal>> for WmiDriver {
+    fn suspend<'bound>(
+        _dev: &'bound wmi::Device<device::Bound>,
+        data: Pin<&<Self as wmi::Driver>::Data<'bound>>,
+    ) -> Result {
+        data.device.ec.reset_fans_auto();
+        Ok(())
+    }
     fn resume<'bound>(
         _dev: &'bound wmi::Device<device::Bound>,
         data: Pin<&<Self as wmi::Driver>::Data<'bound>>,
     ) -> Result {
+        {
+            let _fan_guard = data.device.ec.fan_lock.lock();
+            data.device.ec.fans_manual.store(0, Relaxed);
+        }
         let _guard = data.device.ec.brightness_lock.lock();
         data.device.ec.restore();
         Ok(())
@@ -856,6 +974,13 @@ impl platform::Driver for AcpiDriver {
 
 #[vtable]
 impl pm::SleepOps<platform::Adapter<Self>, platform::Device<device::BoundInternal>> for AcpiDriver {
+    fn suspend<'bound>(
+        _dev: &'bound platform::Device<device::Bound>,
+        data: Pin<&<Self as platform::Driver>::Data<'bound>>,
+    ) -> Result {
+        data.device.ec.reset_fans_auto();
+        Ok(())
+    }
     fn resume<'bound>(
         _dev: &'bound platform::Device<device::Bound>,
         data: Pin<&<Self as platform::Driver>::Data<'bound>>,
@@ -1419,5 +1544,39 @@ impl EcQuery for GetFanInfo {
             duty: bytes[0],
             temp_c: i8::from_ne_bytes([bytes[2]]),
         })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SetFanDuty([u8; CLEVO_MAX_FANS]);
+
+impl EcQuery for SetFanDuty {
+    type Output = ();
+    fn cmd(&self) -> u8 {
+        CLEVO_EC_CMD_SET_FANSPEED_VALUE
+    }
+    fn args(&self) -> Result<EcMethodArgs> {
+        Ok(EcMethodArgs::Scalar(
+            u32::from(self.0[0]) | (u32::from(self.0[1]) << 8) | (u32::from(self.0[2]) << 16),
+        ))
+    }
+    fn deserialize_output(_output: &[u8]) -> Result<Self::Output> {
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SetFansAuto(u32);
+
+impl EcQuery for SetFansAuto {
+    type Output = ();
+    fn cmd(&self) -> u8 {
+        CLEVO_EC_CMD_SET_FANSPEED_AUTO
+    }
+    fn args(&self) -> Result<EcMethodArgs> {
+        Ok(EcMethodArgs::Scalar(self.0))
+    }
+    fn deserialize_output(_output: &[u8]) -> Result<Self::Output> {
+        Ok(())
     }
 }
