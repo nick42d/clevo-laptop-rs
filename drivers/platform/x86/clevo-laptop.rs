@@ -27,7 +27,14 @@ use kernel::{
         NotifyResult, //
     },
     prelude::*,
-    sync::Arc,
+    sync::{
+        atomic::{
+            Atomic,
+            AtomicType,
+            Relaxed, //
+        },
+        Arc, //
+    },
     time::{
         delay::fsleep,
         Delta, //
@@ -92,16 +99,21 @@ trait EcQuery {
     fn deserialize_output(output: &[u8]) -> Result<Self::Output>;
 }
 
-struct WmiEventHandler<'bound> {
+struct ClevoEc<'bound> {
     backend: EcInterface<'bound>,
+    brightness: Atomic<Brightness>,
+}
+
+struct WmiEventHandler<'bound> {
+    ec: Arc<ClevoEc<'bound>>,
     input: Arc<input::SparseInputDevice<'bound>>,
 }
 
 impl BlockingNotifierHandler for WmiEventHandler<'_> {
     fn notify(&self, _action: usize, _data: &()) -> NotifyResult {
-        match self.backend.query(GetEvent) {
-            Ok(event) => handle_ec_event(self.backend.as_dev(), &self.input, event),
-            Err(e) => dev_dbg!(self.backend.as_dev(), "Error {e:?} reading EC event.\n"),
+        match self.ec.backend.query(GetEvent) {
+            Ok(event) => handle_ec_event(self.ec.backend.as_dev(), &self.input, event),
+            Err(e) => dev_dbg!(self.ec.backend.as_dev(), "Error {e:?} reading EC event.\n"),
         }
         NotifyResult::Ok
     }
@@ -115,6 +127,18 @@ static WMI_EVENT_NOTIFIER: notifier::BlockingNotifierHead<()> =
 fn handle_ec_event(dev: &device::Device, input: &input::SparseInputDevice<'_>, event: u32) {
     if !input.report_event::<true>(event, 1) {
         dev_dbg!(dev, "Unknown Clevo EC event: 0x{event:02x}\n");
+    }
+}
+
+fn restore_wmi_state(dev: &wmi::Device<device::Bound>, brightness: Brightness) {
+    if let Err(e) = EcInterface::query_wmi_bound(dev, SetEventsEnabled) {
+        dev_warn!(dev.as_ref(), "Error {e:?} enabling EC events on resume.\n");
+    }
+    if let Err(e) = EcInterface::query_wmi_bound(dev, SetWhiteBrightness(brightness)) {
+        dev_warn!(
+            dev.as_ref(),
+            "Error {e:?} restoring keyboard brightness on resume.\n"
+        );
     }
 }
 
@@ -151,6 +175,7 @@ struct WmiDeviceData<'bound> {
     // Dropped first so in-flight WMI event callbacks are drained before `_led` tears down.
     #[pin]
     _notifier: notifier::BlockingNotifierRegistration<'static, WmiEventHandler<'bound>>,
+    ec: Arc<ClevoEc<'bound>>,
     _led: LedRegistration<'bound>,
     _input: Arc<input::SparseInputDevice<'bound>>,
 }
@@ -196,6 +221,14 @@ impl wmi::Driver for WmiDriver {
                     Brightness::OFF
                 });
 
+            let ec = Arc::new(
+                ClevoEc {
+                    backend,
+                    brightness: Atomic::new(initial_brightness),
+                },
+                GFP_KERNEL,
+            )?;
+
             let led_dev = KBox::pin_init(
                 led::DeviceBuilder::new()
                     .name(c"white:kbd_backlight")
@@ -203,7 +236,7 @@ impl wmi::Driver for WmiDriver {
                     .initial_brightness(initial_brightness.raw().into())
                     .build(
                         dev.as_ref(),
-                        Ok::<_, Error>(FixedColorLedOperations { backend }),
+                        Ok::<_, Error>(FixedColorLedOperations { ec: ec.clone() }),
                     ),
                 GFP_KERNEL,
             )?;
@@ -217,7 +250,7 @@ impl wmi::Driver for WmiDriver {
                 GFP_KERNEL,
             )?;
 
-            if let Err(e) = backend.query(SetEventsEnabled) {
+            if let Err(e) = ec.backend.query(SetEventsEnabled) {
                 dev_warn!(dev, "Error {e:?} enabling EC events.\n");
             }
 
@@ -228,15 +261,25 @@ impl wmi::Driver for WmiDriver {
                     WMI_EVENT_NOTIFIER.register(
                         0,
                         WmiEventHandler {
-                            backend,
+                            ec: ec.clone(),
                             input: input.clone(),
                         },
                     )
                 },
+                ec,
                 _led: LedRegistration::White5Step { _dev: led_dev },
                 _input: input,
             }))
         })
+    }
+
+    fn resume<'bound>(
+        dev: &'bound wmi::Device<device::Bound>,
+        data: Pin<&Self::Data<'bound>>,
+    ) -> Result {
+        let brightness = data.ec.brightness.load(Relaxed);
+        restore_wmi_state(dev, brightness);
+        Ok(())
     }
 }
 
@@ -278,7 +321,7 @@ enum LedRegistration<'bound> {
 /// Represents how to perform LED operations for a Clevo single-color LED keyboard, generic over
 /// `MAX_BRIGHTNESS`.
 struct FixedColorLedOperations<'bound, const MAX_BRIGHTNESS: u8> {
-    backend: EcInterface<'bound>,
+    ec: Arc<ClevoEc<'bound>>,
 }
 #[vtable]
 impl<'bound, const MAX_BRIGHTNESS: u8> LedOps for FixedColorLedOperations<'bound, MAX_BRIGHTNESS> {
@@ -293,13 +336,15 @@ impl<'bound, const MAX_BRIGHTNESS: u8> LedOps for FixedColorLedOperations<'bound
         let clamped = u8::try_from(brightness)
             .unwrap_or(MAX_BRIGHTNESS)
             .min(MAX_BRIGHTNESS);
-        self.backend
-            .query(SetWhiteBrightness(Brightness::new(clamped)))
+        self.ec
+            .backend
+            .query(SetWhiteBrightness(Brightness::new(clamped)))?;
+        self.ec.brightness.store(Brightness::new(clamped), Relaxed);
+        Ok(())
     }
 }
 
 /// Interface to Clevo Embedded Controller.
-#[derive(Copy, Clone)]
 enum EcInterface<'bound> {
     Wmi(&'bound wmi::Device<device::Bound>),
 }
@@ -310,20 +355,44 @@ impl EcInterface<'_> {
         }
     }
 
+    fn query_with<Q, F>(dev: &device::Device, query: Q, invoke: F) -> Result<Q::Output>
+    where
+        Q: EcQuery + core::fmt::Debug,
+        Q::Output: core::fmt::Debug,
+        F: FnOnce(u8, &EcMethodArgs) -> Result<Q::Output>,
+    {
+        let cmd = query.cmd();
+        let arg = query.args();
+
+        dev_dbg!(dev, "ec cmd {query:?} method_id 0x{cmd:02x} arg {arg:x?}\n");
+        let res = invoke(cmd, &arg)?;
+        dev_dbg!(dev, "ec cmd {query:?} -> {res:?}\n");
+        Ok(res)
+    }
+
+    fn query_wmi_bound<Q>(wdev: &wmi::Device<device::Bound>, query: Q) -> Result<Q::Output>
+    where
+        Q: EcQuery + core::fmt::Debug,
+        Q::Output: core::fmt::Debug,
+    {
+        Self::query_with(wdev.as_ref(), query, |cmd, arg| {
+            let buf = wdev.invoke_method(
+                CLEVO_EC_WMI_INSTANCE,
+                cmd.into(),
+                arg.as_bytes(),
+                core::mem::size_of::<Q::Output>(),
+            )?;
+            Q::deserialize_output(&buf)
+        })
+    }
+
     /// Send a query to the EC, receiving a response.
     fn query<Q>(&self, query: Q) -> Result<Q::Output>
     where
         Q: EcQuery + core::fmt::Debug,
         Q::Output: core::fmt::Debug,
     {
-        let cmd = query.cmd();
-        let arg = query.args();
-
-        dev_dbg!(
-            self.as_dev(),
-            "ec cmd {query:?} method_id 0x{cmd:02x} arg {arg:x?}\n"
-        );
-        let res = match self {
+        Self::query_with(self.as_dev(), query, |cmd, arg| match self {
             Self::Wmi(wdev) => {
                 let buf = wdev.invoke_method(
                     CLEVO_EC_WMI_INSTANCE,
@@ -331,11 +400,9 @@ impl EcInterface<'_> {
                     arg.as_bytes(),
                     core::mem::size_of::<Q::Output>(),
                 )?;
-                Q::deserialize_output(&buf)?
+                Q::deserialize_output(&buf)
             }
-        };
-        dev_dbg!(self.as_dev(), "ec cmd {query:?} -> {res:?}\n");
-        Ok(res)
+        })
     }
     /// Detect backlight type e.g white.
     fn detect_backlight_type(&self) -> Result<Option<KbBacklightType>> {
@@ -373,6 +440,7 @@ impl EcInterface<'_> {
 }
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Copy, Clone)]
+#[repr(transparent)]
 struct Brightness(u8);
 impl Brightness {
     const OFF: Self = Self(0);
@@ -383,6 +451,10 @@ impl Brightness {
     const fn raw(self) -> u8 {
         self.0
     }
+}
+// SAFETY: This wrapper has the same size, alignment, and valid bit patterns as a signed byte.
+unsafe impl AtomicType for Brightness {
+    type Repr = i8;
 }
 
 /// Keyboard backlight type - e.g Fixed Color
