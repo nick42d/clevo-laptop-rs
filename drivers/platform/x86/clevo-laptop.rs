@@ -15,6 +15,7 @@ use kernel::{
     self,
     device,
     dmi,
+    input,
     led::{
         self,
         LedOps,
@@ -26,6 +27,7 @@ use kernel::{
         NotifyResult, //
     },
     prelude::*,
+    sync::Arc,
     time::{
         delay::fsleep,
         Delta, //
@@ -54,6 +56,19 @@ const CLEVO_BIOS_FEATURE_CODE_3_ZONE_RGB_KB: u32 = 0x0040_0000;
 const CLEVO_BIOS_FEATURE_CODE_WHITE_ONLY_KB_MAX_5: u32 = 0x4000;
 const CLEVO_EC_WMI_INSTANCE: u8 = 0;
 
+const CLEVO_KEYMAP: input::Keymap<10> = input::Keymap::new([
+    input::KeyEntry::key(0x81, input::KeyCode::KBDILLUMDOWN),
+    input::KeyEntry::key(0x82, input::KeyCode::KBDILLUMUP),
+    input::KeyEntry::key(0x9F, input::KeyCode::KBDILLUMTOGGLE),
+    input::KeyEntry::key(0x20, input::KeyCode::KBDILLUMDOWN),
+    input::KeyEntry::key(0x21, input::KeyCode::KBDILLUMUP),
+    input::KeyEntry::key(0x3F, input::KeyCode::KBDILLUMTOGGLE),
+    input::KeyEntry::key(0x5D, input::KeyCode::F21),
+    input::KeyEntry::key(0x85, input::KeyCode::RFKILL),
+    input::KeyEntry::ignore(0xFA),
+    input::KeyEntry::ignore(0xFB),
+]);
+
 module! {
     type: ClevoLaptopModule,
     name: "clevo-laptop",
@@ -79,12 +94,13 @@ trait EcQuery {
 
 struct WmiEventHandler<'bound> {
     backend: EcInterface<'bound>,
+    input: Arc<input::SparseInputDevice<'bound>>,
 }
 
 impl BlockingNotifierHandler for WmiEventHandler<'_> {
     fn notify(&self, _action: usize, _data: &()) -> NotifyResult {
         match self.backend.query(GetEvent) {
-            Ok(event) => handle_ec_event(self.backend.as_dev(), event),
+            Ok(event) => handle_ec_event(self.backend.as_dev(), &self.input, event),
             Err(e) => dev_dbg!(self.backend.as_dev(), "Error {e:?} reading EC event.\n"),
         }
         NotifyResult::Ok
@@ -96,8 +112,10 @@ static WMI_EVENT_NOTIFIER: notifier::BlockingNotifierHead<()> =
     // never uninitialized while the module remains loaded.
     unsafe { notifier::BlockingNotifierHead::new_uninit() };
 
-fn handle_ec_event(dev: &device::Device, event: u32) {
-    dev_dbg!(dev, "Clevo EC event: 0x{event:02x}\n");
+fn handle_ec_event(dev: &device::Device, input: &input::SparseInputDevice<'_>, event: u32) {
+    if !input.report_event::<true>(event, 1) {
+        dev_dbg!(dev, "Unknown Clevo EC event: 0x{event:02x}\n");
+    }
 }
 
 /// RAII guard for Clevo Laptop Module holding all subsystem drivers e.g WMI.
@@ -134,6 +152,7 @@ struct WmiDeviceData<'bound> {
     #[pin]
     _notifier: notifier::BlockingNotifierRegistration<'static, WmiEventHandler<'bound>>,
     _led: LedRegistration<'bound>,
+    _input: Arc<input::SparseInputDevice<'bound>>,
 }
 
 struct WmiDriver;
@@ -189,6 +208,15 @@ impl wmi::Driver for WmiDriver {
                 GFP_KERNEL,
             )?;
 
+            let input = Arc::pin_init(
+                input::Builder::new()?
+                    .name(c"Clevo Keyboard")
+                    .phys(c"clevo-laptop/input0")
+                    .setup_sparse_keymap(&CLEVO_KEYMAP)?
+                    .register(dev.as_ref()),
+                GFP_KERNEL,
+            )?;
+
             if let Err(e) = backend.query(SetEventsEnabled) {
                 dev_warn!(dev, "Error {e:?} enabling EC events.\n");
             }
@@ -197,9 +225,16 @@ impl wmi::Driver for WmiDriver {
                 // SAFETY: `WmiDeviceData<'bound>` is owned by `wmi::Driver` and dropped before
                 // unbind, so the registration is never forgotten before `'bound` ends.
                 _notifier <- unsafe {
-                    WMI_EVENT_NOTIFIER.register(0, WmiEventHandler { backend })
+                    WMI_EVENT_NOTIFIER.register(
+                        0,
+                        WmiEventHandler {
+                            backend,
+                            input: input.clone(),
+                        },
+                    )
                 },
                 _led: LedRegistration::White5Step { _dev: led_dev },
+                _input: input,
             }))
         })
     }

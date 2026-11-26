@@ -1064,7 +1064,9 @@ config CLEVO_LAPTOP
 	depends on RUST
 	depends on ACPI_WMI=y
 	depends on DMI
+	depends on INPUT=y
 	depends on LEDS_CLASS
+	select INPUT_SPARSEKMAP
 	help
 	  This driver provides platform support for Clevo barebones and
 	  rebranded laptops (Tuxedo, Metabox, Sager, XMG, etc.).
