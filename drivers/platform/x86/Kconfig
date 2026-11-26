@@ -1062,6 +1062,7 @@ source "drivers/platform/x86/tuxedo/Kconfig"
 config CLEVO_LAPTOP
 	tristate "Clevo Laptop Platform Driver"
 	depends on RUST
+	depends on ACPI
 	depends on ACPI_WMI=y
 	depends on DMI
 	depends on INPUT=y
