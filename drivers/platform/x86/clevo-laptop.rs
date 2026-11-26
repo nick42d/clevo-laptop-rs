@@ -20,6 +20,11 @@ use kernel::{
         LedOps,
         Normal, //
     },
+    notifier::{
+        self,
+        BlockingNotifierHandler,
+        NotifyResult, //
+    },
     prelude::*,
     sync::{
         atomic::{
@@ -39,10 +44,12 @@ use kernel::{
 ///
 /// This GUID is non-unique (shared by Uniwill for example) and cannot be trusted
 /// to uniquely identify a Clevo device.
+const CLEVO_WMI_EVENT_GUID: &CStr = c"ABBC0F6B-8EA1-11D1-00A0-C90629100000";
 const CLEVO_WMI_METHOD_GUID: &CStr = c"ABBC0F6D-8EA1-11D1-00A0-C90629100000";
 /// DMI board name allowlist, restricted to tested boards since the WMI GUID is not
 /// unique.
 const SUPPORTED_BOARDS: &[&CStr] = &[c"NLx0AU"];
+const CLEVO_EC_CMD_GET_EVENT: u8 = 0x01;
 const CLEVO_EC_CMD_GET_SPECS: u8 = 0x0D;
 const CLEVO_EC_CMD_GET_BIOS_FEATURES_1: u8 = 0x52;
 const CLEVO_EC_CMD_GET_BIOS_FEATURES_2: u8 = 0x7A;
@@ -78,11 +85,36 @@ trait EcQuery {
     fn deserialize_output(output: &[u8]) -> Result<Self::Output>;
 }
 
+struct WmiEventHandler<'bound> {
+    ec: Arc<ClevoEc<'bound>>,
+}
+
+impl BlockingNotifierHandler for WmiEventHandler<'_> {
+    fn notify(&self, _action: usize, _data: &()) -> NotifyResult {
+        match self.ec.backend.query(GetEvent) {
+            Ok(event) => handle_ec_event(self.ec.backend.as_dev(), event),
+            Err(e) => dev_dbg!(self.ec.backend.as_dev(), "Error {e:?} reading EC event.\n"),
+        }
+        NotifyResult::Ok
+    }
+}
+
+static WMI_EVENT_NOTIFIER: notifier::BlockingNotifierHead<()> =
+    // SAFETY: Initialized once during module initialization before any driver is registered and
+    // never uninitialized while the module remains loaded.
+    unsafe { notifier::BlockingNotifierHead::new_uninit() };
+
+fn handle_ec_event(dev: &device::Device, event: u32) {
+    dev_dbg!(dev, "Clevo EC event: 0x{event:02x}\n");
+}
+
 /// RAII guard for Clevo Laptop Module holding all subsystem drivers e.g WMI.
 #[pin_data]
 struct ClevoLaptopModule {
     #[pin]
-    _wmi_driver: wmi::Registration<WmiDriver<'static>>,
+    _wmi_event_driver: wmi::Registration<WmiEventDriver>,
+    #[pin]
+    _wmi_driver: wmi::Registration<WmiDriver>,
 }
 
 impl kernel::InPlaceModule for ClevoLaptopModule {
@@ -93,7 +125,11 @@ impl kernel::InPlaceModule for ClevoLaptopModule {
             if maybe_board_name.is_none_or(|board| !SUPPORTED_BOARDS.contains(&board)) {
                 return Err(ENODEV);
             }
+            // SAFETY: Called once during module initialization before any driver registration or
+            // callback can access the shared event notifier.
+            unsafe { WMI_EVENT_NOTIFIER.init(c"WMI_EVENT_NOTIFIER", kernel::static_lock_class!()) };
             Ok(try_pin_init!(Self {
+                _wmi_event_driver <- wmi::Registration::new(c"clevo-laptop-events", module),
                 _wmi_driver <- wmi::Registration::new(c"clevo-laptop", module),
             }))
         })
@@ -108,6 +144,9 @@ struct ClevoEc<'bound> {
 impl ClevoEc<'_> {
     fn restore(&self) {
         let dev = self.backend.as_dev();
+        if let Err(e) = self.backend.query(SetEventsEnabled) {
+            dev_warn!(dev, "Error {e:?} enabling EC events on resume.\n");
+        }
         let raw = self.brightness.load(Relaxed);
         let brightness = u8::try_from(raw)
             .ok()
@@ -119,20 +158,24 @@ impl ClevoEc<'_> {
     }
 }
 
-/// RAII guard for Clevo WMI driver holding all subsystem devices e.g LED device.
 #[pin_data]
-struct WmiDriver<'a> {
-    ec: Arc<ClevoEc<'a>>,
-    _led: LedRegistration<'a>,
+struct WmiDeviceData<'bound> {
+    // Dropped first so in-flight WMI event callbacks are drained before `_led` tears down.
+    #[pin]
+    _notifier: notifier::BlockingNotifierRegistration<'static, WmiEventHandler<'bound>>,
+    ec: Arc<ClevoEc<'bound>>,
+    _led: LedRegistration<'bound>,
 }
+
+struct WmiDriver;
 
 kernel::wmi_device_table!(WMI_TABLE, [wmi::DeviceId::new(CLEVO_WMI_METHOD_GUID)]);
 
-static WMI_PM_OPS: wmi::PmOps<WmiDriver<'static>> = wmi::sleep_pm_ops();
+static WMI_PM_OPS: wmi::PmOps<WmiDriver> = wmi::sleep_pm_ops();
 
 #[vtable]
-impl wmi::Driver for WmiDriver<'static> {
-    type Data<'bound> = WmiDriver<'bound>;
+impl wmi::Driver for WmiDriver {
+    type Data<'bound> = WmiDeviceData<'bound>;
     const ID_TABLE: wmi::IdTable = &WMI_TABLE;
     const DEV_PM_OPS: Option<pm::AdapterOpsRef<'static, wmi::Adapter<Self>>> =
         Some(WMI_PM_OPS.pm_ops());
@@ -183,11 +226,17 @@ impl wmi::Driver for WmiDriver<'static> {
                 GFP_KERNEL,
             )?;
 
-            if let Err(e) = led_dev.backend.query(SetEventsEnabled) {
+            if let Err(e) = ec.backend.query(SetEventsEnabled) {
                 dev_warn!(dev, "Error {e:?} enabling EC events.\n");
             }
 
-            Ok(try_pin_init!(WmiDriver {
+            let notifier_ec = ec.clone();
+            Ok(try_pin_init!(WmiDeviceData {
+                // SAFETY: `WmiDeviceData<'bound>` is owned by `wmi::Driver` and dropped before
+                // unbind, so the registration is never forgotten before `'bound` ends.
+                _notifier <- unsafe {
+                    WMI_EVENT_NOTIFIER.register(0, WmiEventHandler { ec: notifier_ec })
+                },
                 ec,
                 _led: LedRegistration::White5Step { _dev: led_dev },
             }))
@@ -196,23 +245,47 @@ impl wmi::Driver for WmiDriver<'static> {
 }
 
 #[vtable]
-impl pm::sleep::Ops for WmiDriver<'static> {
+impl pm::sleep::Ops for WmiDriver {
     type Adapter = wmi::Adapter<Self>;
     type DeviceType = wmi::Device<device::Bound>;
 
     fn resume<'bound>(
         _dev: &'bound Self::DeviceType,
-        data: Pin<&WmiDriver<'bound>>,
+        data: Pin<&WmiDeviceData<'bound>>,
     ) -> Result {
         data.ec.restore();
         Ok(())
     }
 }
 
+struct WmiEventDriver;
+
+kernel::wmi_device_table!(WMI_EVENT_TABLE, [wmi::DeviceId::new(CLEVO_WMI_EVENT_GUID)]);
+
+#[vtable]
+impl wmi::Driver for WmiEventDriver {
+    type Data<'bound> = Self;
+    const ID_TABLE: wmi::IdTable = &WMI_EVENT_TABLE;
+
+    fn probe<'bound>(
+        _dev: &'bound wmi::Device<device::Core<'_>>,
+    ) -> impl PinInit<Self::Data<'bound>, Error> + 'bound {
+        Ok(WmiEventDriver)
+    }
+
+    fn notify<'bound>(
+        _dev: &'bound wmi::Device<device::Bound>,
+        _data: Pin<&Self::Data<'bound>>,
+        _event_data: &[u8],
+    ) {
+        WMI_EVENT_NOTIFIER.call_chain(0, &());
+    }
+}
+
 /// RAII guard for Clevo LED device holding the appropriate sysfs device for the backlight type.
-enum LedRegistration<'a> {
+enum LedRegistration<'bound> {
     White5Step {
-        _dev: Pin<KBox<led::Device<'a, FixedColorLedOperations<'a, 5>>>>,
+        _dev: Pin<KBox<led::Device<'bound, FixedColorLedOperations<'bound, 5>>>>,
     },
 }
 
@@ -223,7 +296,7 @@ struct FixedColorLedOperations<'a, const MAX_BRIGHTNESS: u8> {
     ec: Arc<ClevoEc<'a>>,
 }
 #[vtable]
-impl<'a, const MAX_BRIGHTNESS: u8> LedOps for FixedColorLedOperations<'a, MAX_BRIGHTNESS> {
+impl<'bound, const MAX_BRIGHTNESS: u8> LedOps for FixedColorLedOperations<'bound, MAX_BRIGHTNESS> {
     const BLOCKING: bool = true;
     const MAX_BRIGHTNESS: u32 = MAX_BRIGHTNESS as u32;
     type Mode = Normal;
@@ -241,10 +314,11 @@ impl<'a, const MAX_BRIGHTNESS: u8> LedOps for FixedColorLedOperations<'a, MAX_BR
 }
 
 /// Interface to Clevo Embedded Controller.
-enum EcInterface<'a> {
-    Wmi(&'a wmi::Device<device::Bound>),
+#[derive(Copy, Clone)]
+enum EcInterface<'bound> {
+    Wmi(&'bound wmi::Device<device::Bound>),
 }
-impl<'a> EcInterface<'a> {
+impl EcInterface<'_> {
     fn as_dev(&self) -> &device::Device {
         match self {
             Self::Wmi(wdev) => wdev.as_ref(),
@@ -260,24 +334,23 @@ impl<'a> EcInterface<'a> {
         let cmd = query.cmd();
         let arg = query.args();
 
-        match self {
+        dev_dbg!(
+            self.as_dev(),
+            "ec cmd {query:?} method_id 0x{cmd:02x} arg {arg:x?}\n"
+        );
+        let res = match self {
             Self::Wmi(wdev) => {
-                dev_dbg!(
-                    wdev,
-                    "ec cmd {query:?} method_id 0x{cmd:02x} arg {arg:x?}\n"
-                );
                 let buf = wdev.invoke_method(
                     CLEVO_EC_WMI_INSTANCE,
                     cmd.into(),
                     arg.as_bytes(),
                     core::mem::size_of::<Q::Output>(),
                 )?;
-
-                let res = Q::deserialize_output(&buf)?;
-                dev_dbg!(wdev, "ec cmd {query:?} -> {res:?}\n");
-                Ok(res)
+                Q::deserialize_output(&buf)?
             }
-        }
+        };
+        dev_dbg!(self.as_dev(), "ec cmd {query:?} -> {res:?}\n");
+        Ok(res)
     }
     /// Detect backlight type e.g white.
     fn detect_backlight_type(&self) -> Result<Option<KbBacklightType>> {
@@ -379,6 +452,7 @@ impl EcMethodArgs {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SetWhiteBrightness<const MAX: u8>(Brightness<MAX>);
+struct GetEvent;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct GetWhiteBrightness<const MAX: u8>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -390,6 +464,19 @@ struct GetBiosFeatures1;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct GetBiosFeatures2;
 
+impl EcQuery for GetEvent {
+    type Output = u32;
+    fn cmd(&self) -> u8 {
+        CLEVO_EC_CMD_GET_EVENT
+    }
+    fn args(&self) -> EcMethodArgs {
+        EcMethodArgs::Scalar(0)
+    }
+    fn deserialize_output(output: &[u8]) -> Result<Self::Output> {
+        let (val, _) = u32::read_from_prefix(output).map_err(|_| ENODATA)?;
+        Ok(val)
+    }
+}
 impl<const MAX: u8> EcQuery for SetWhiteBrightness<MAX> {
     type Output = ();
     fn cmd(&self) -> u8 {
