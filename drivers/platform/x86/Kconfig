@@ -1064,7 +1064,9 @@ config CLEVO_LAPTOP
 	depends on RUST
 	depends on ACPI_WMI=y
 	depends on DMI
+	depends on INPUT=y
 	depends on LEDS_CLASS=y
+	select INPUT_SPARSEKMAP
 	help
 	  This driver provides platform support for Clevo barebones
 	  laptops. Currently only Clevo NLx0AU boards (e.g. Metabox Edge
