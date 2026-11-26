@@ -1070,6 +1070,7 @@ config CLEVO_LAPTOP
 	depends on LEDS_CLASS=y
 	depends on POWER_SUPPLY
 	select INPUT_SPARSEKMAP
+	select LEDS_BRIGHTNESS_HW_CHANGED
 	help
 	  This driver provides platform support for Clevo barebones over
 	  ACPI and WMI, including the 5-step white keyboard backlight,

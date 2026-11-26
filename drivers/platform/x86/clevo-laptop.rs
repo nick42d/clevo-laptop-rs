@@ -75,6 +75,7 @@ const CLEVO_EC_CMD_LEGACY_FLEXI_READ: u8 = 0x77;
 const CLEVO_BIOS_FEATURE_CODE_WHITE_ONLY_KB: u32 = 0x4000_0000;
 const CLEVO_BIOS_FEATURE_CODE_3_ZONE_RGB_KB: u32 = 0x0040_0000;
 const CLEVO_BIOS_FEATURE_CODE_WHITE_ONLY_KB_MAX_5: u32 = 0x4000;
+const CLEVO_EC_EVENT_KB_LEDS_CYCLE_BRIGHTNESS: u32 = 0x8A;
 const CLEVO_EC_WMI_INSTANCE: u8 = 0;
 
 const LEGACY_FLEXI_EXCLUDED_BOARDS: &[&CStr] = &[
@@ -185,10 +186,11 @@ fn detect_flexi_protocol(backend: &EcInterface<'_>) -> Option<FlexiProtocol> {
     }
     if let Some(board) = dmi::get_system_info(dmi::Field::BoardName) {
         let board_bytes = board.to_bytes();
-        if LEGACY_FLEXI_EXCLUDED_BOARDS
-            .iter()
-            .any(|pat| board_bytes.windows(pat.to_bytes().len()).any(|w| w == pat.to_bytes()))
-        {
+        if LEGACY_FLEXI_EXCLUDED_BOARDS.iter().any(|pat| {
+            board_bytes
+                .windows(pat.to_bytes().len())
+                .any(|w| w == pat.to_bytes())
+        }) {
             return None;
         }
     }
@@ -206,6 +208,8 @@ fn detect_flexi_protocol(backend: &EcInterface<'_>) -> Option<FlexiProtocol> {
 struct ClevoEc<'bound> {
     backend: EcInterface<'bound>,
     brightness: Atomic<Brightness>,
+    #[pin]
+    brightness_lock: Mutex<()>,
     flexi_protocol: Option<FlexiProtocol>,
     #[pin]
     flexi_lock: Mutex<()>,
@@ -217,9 +221,13 @@ impl ClevoEc<'_> {
         if let Err(e) = self.backend.query(SetEventsEnabled) {
             dev_warn!(dev, "Error {e:?} enabling EC events on resume.\n");
         }
+        let _guard = self.brightness_lock.lock();
         let brightness = self.brightness.load(Relaxed);
         if let Err(e) = self.backend.query(SetWhiteBrightness(brightness)) {
-            dev_warn!(dev, "Error {e:?} restoring keyboard brightness on resume.\n");
+            dev_warn!(
+                dev,
+                "Error {e:?} restoring keyboard brightness on resume.\n"
+            );
         }
     }
 
@@ -295,13 +303,14 @@ impl ClevoEc<'_> {
 
 struct WmiEventHandler<'bound> {
     ec: Arc<ClevoEc<'bound>>,
+    led: Arc<LedRegistration<'bound>>,
     input: Arc<input::SparseInputDevice<'bound>>,
 }
 
 impl BlockingNotifierHandler for WmiEventHandler<'_> {
     fn notify(&self, _action: usize, _data: &()) -> NotifyResult {
         match self.ec.backend.query(GetEvent) {
-            Ok(event) => handle_ec_event(self.ec.backend.as_dev(), &self.input, event),
+            Ok(event) => handle_ec_event(&self.ec, &self.led, &self.input, event),
             Err(e) => dev_dbg!(self.ec.backend.as_dev(), "Error {e:?} reading EC event.\n"),
         }
         NotifyResult::Ok
@@ -313,9 +322,37 @@ static WMI_EVENT_NOTIFIER: notifier::BlockingNotifierHead<()> =
     // never uninitialized while the module remains loaded.
     unsafe { notifier::BlockingNotifierHead::new_uninit() };
 
-fn handle_ec_event(dev: &device::Device, input: &input::SparseInputDevice<'_>, event: u32) {
+fn handle_ec_event(
+    ec: &ClevoEc<'_>,
+    led: &LedRegistration<'_>,
+    input: &input::SparseInputDevice<'_>,
+    event: u32,
+) {
+    if event == CLEVO_EC_EVENT_KB_LEDS_CYCLE_BRIGHTNESS {
+        let _guard = ec.brightness_lock.lock();
+        match ec
+            .backend
+            .query(GetWhiteBrightness)
+            .and_then(|b| (b <= Brightness::new(5)).then_some(b).ok_or(ERANGE))
+        {
+            Ok(brightness) => {
+                ec.brightness.store(brightness, Relaxed);
+                led.notify_hw_changed(brightness.raw().into());
+            }
+            Err(e) => {
+                dev_dbg!(
+                    ec.backend.as_dev(),
+                    "Error {e:?} reading keyboard brightness on EC event.\n"
+                );
+            }
+        }
+        return;
+    }
     if !input.report_event::<true>(event, 1) {
-        dev_dbg!(dev, "Unknown Clevo EC event: 0x{event:02x}\n");
+        dev_dbg!(
+            ec.backend.as_dev(),
+            "Unknown Clevo EC event: 0x{event:02x}\n"
+        );
     }
 }
 
@@ -491,7 +528,7 @@ impl acpi::BatteryHookOps for FlexiBatteryHook<'_> {
 
 struct ClevoDevice<'bound> {
     ec: Arc<ClevoEc<'bound>>,
-    _led: LedRegistration<'bound>,
+    led: Arc<LedRegistration<'bound>>,
     input: Arc<input::SparseInputDevice<'bound>>,
     _battery_hook: Option<acpi::BatteryHook<'bound, FlexiBatteryHook<'bound>>>,
 }
@@ -531,6 +568,7 @@ fn probe_device<'bound>(
         try_pin_init!(ClevoEc {
             backend,
             brightness: Atomic::new(initial_brightness.raw() as i8),
+            brightness_lock <- new_mutex!(()),
             flexi_protocol,
             flexi_lock <- new_mutex!(()),
         }),
@@ -543,12 +581,14 @@ fn probe_device<'bound>(
             .name(c"white:kbd_backlight")
             .color(led::Color::White)
             .initial_brightness(initial_brightness.raw().into())
+            .hw_changed(true)
             .build(
                 dev,
                 try_pin_init!(FixedColorLedOperations { ec: led_ec }),
             ),
         GFP_KERNEL,
     )?;
+    let led = Arc::new(LedRegistration::White5Step { dev: led_dev }, GFP_KERNEL)?;
 
     let input = Arc::pin_init(
         input::Builder::new()?
@@ -574,7 +614,7 @@ fn probe_device<'bound>(
 
     Ok(ClevoDevice {
         ec,
-        _led: LedRegistration::White5Step { _dev: led_dev },
+        led,
         input,
         _battery_hook: battery_hook,
     })
@@ -611,12 +651,13 @@ impl wmi::Driver for WmiDriver {
             enable_ec_events(dev.as_ref(), &device.ec);
 
             let ec = device.ec.clone();
+            let led = device.led.clone();
             let input = device.input.clone();
             Ok(try_pin_init!(WmiDeviceData {
                 // SAFETY: `WmiDeviceData<'bound>` is owned by `wmi::Driver` and dropped before
                 // unbind, so the registration is never forgotten before `'bound` ends.
                 _notifier <- unsafe {
-                    WMI_EVENT_NOTIFIER.register(0, WmiEventHandler { ec, input })
+                    WMI_EVENT_NOTIFIER.register(0, WmiEventHandler { ec, led, input })
                 },
                 device,
             }))
@@ -630,6 +671,7 @@ impl pm::SleepOps<wmi::Adapter<Self>, wmi::Device<device::BoundInternal>> for Wm
         _dev: &'bound wmi::Device<device::Bound>,
         data: Pin<&<Self as wmi::Driver>::Data<'bound>>,
     ) -> Result {
+        let _guard = data.device.ec.brightness_lock.lock();
         data.device.ec.restore();
         Ok(())
     }
@@ -637,6 +679,7 @@ impl pm::SleepOps<wmi::Adapter<Self>, wmi::Device<device::BoundInternal>> for Wm
 
 struct AcpiNotifyHandler<'bound> {
     ec: Arc<ClevoEc<'bound>>,
+    led: Arc<LedRegistration<'bound>>,
     input: Arc<input::SparseInputDevice<'bound>>,
 }
 
@@ -658,7 +701,7 @@ impl acpi::NotifyHandler for AcpiNotifyHandler<'_> {
         } else {
             event
         };
-        handle_ec_event(self.ec.backend.as_dev(), &self.input, code);
+        handle_ec_event(&self.ec, &self.led, &self.input, code);
     }
 }
 
@@ -703,6 +746,7 @@ impl platform::Driver for AcpiDriver {
             acpi::NotifyType::All,
             AcpiNotifyHandler {
                 ec: device.ec.clone(),
+                led: device.led.clone(),
                 input: device.input.clone(),
             },
         )?;
@@ -752,8 +796,16 @@ impl wmi::Driver for WmiEventDriver {
 /// RAII guard for Clevo LED device holding the appropriate sysfs device for the backlight type.
 enum LedRegistration<'bound> {
     White5Step {
-        _dev: Pin<KBox<led::Device<'bound, FixedColorLedOperations<'bound, 5>>>>,
+        dev: Pin<KBox<led::Device<'bound, FixedColorLedOperations<'bound, 5>>>>,
     },
+}
+
+impl LedRegistration<'_> {
+    fn notify_hw_changed(&self, brightness: u32) {
+        match self {
+            Self::White5Step { dev } => dev.notify_brightness_hw_changed(brightness),
+        }
+    }
 }
 
 /// Represents how to perform LED operations for a Clevo single-color LED keyboard, generic over
@@ -770,6 +822,7 @@ impl<'bound, const MAX_BRIGHTNESS: u8> LedOps for FixedColorLedOperations<'bound
 
     fn brightness_set<'bound>(self: &led::Device<'bound, Self>, brightness: u32) -> Result<()> {
         let clamped = Brightness::<MAX_BRIGHTNESS>::from_u32_clamped(brightness);
+        let _guard = self.ec.brightness_lock.lock();
         self.ec.backend.query(SetWhiteBrightness(clamped))?;
         if MAX_BRIGHTNESS == 5 {
             if let Ok(b) = i8::try_from(clamped.raw()) {
@@ -777,6 +830,11 @@ impl<'bound, const MAX_BRIGHTNESS: u8> LedOps for FixedColorLedOperations<'bound
             }
         }
         Ok(())
+    }
+
+    fn brightness_get<'b>(self: &<Self::Mode as led::Mode>::Device<'b, Self>) -> Result<u32> {
+        let raw = self.ec.brightness.load(Relaxed);
+        Ok(u32::try_from(raw).unwrap_or(0))
     }
 }
 
