@@ -13,8 +13,10 @@ use core::f32::MAX_10_EXP;
 
 use kernel::{
     self,
+    acpi,
     device,
     dmi,
+    driver,
     input,
     led::{
         self,
@@ -26,8 +28,10 @@ use kernel::{
         BlockingNotifierHandler,
         NotifyResult, //
     },
+    platform,
     prelude::*,
     sync::{
+        aref::ARef,
         atomic::{
             Atomic,
             AtomicType,
@@ -48,6 +52,8 @@ use kernel::{
 /// to uniquely identify a Clevo device.
 const CLEVO_WMI_EVENT_GUID: &CStr = c"ABBC0F6B-8EA1-11D1-00A0-C90629100000";
 const CLEVO_WMI_METHOD_GUID: &CStr = c"ABBC0F6D-8EA1-11D1-00A0-C90629100000";
+const CLEVO_ACPI_HID: &CStr = c"CLV0001";
+const CLEVO_ACPI_DSM_UUID: &CStr = c"93f224e4-fbdc-4bbf-add6-db71bdc0afad";
 /// DMI board name allowlist, restricted to tested boards since the WMI GUID is not
 /// unique.
 const SUPPORTED_BOARDS: &[&CStr] = &[c"NLx0AU"];
@@ -95,6 +101,9 @@ trait EcQuery {
     fn cmd(&self) -> u8;
     /// EC method args.
     fn args(&self) -> EcMethodArgs;
+    fn expects_buffer() -> bool {
+        false
+    }
     /// Each command must know how to deserialize itself from the raw EC output.
     fn deserialize_output(output: &[u8]) -> Result<Self::Output>;
 }
@@ -143,41 +152,132 @@ fn restore_wmi_state(dev: &wmi::Device<device::Bound>, brightness: Brightness) {
 }
 
 /// RAII guard for Clevo Laptop Module holding all subsystem drivers e.g WMI.
-#[pin_data]
-struct ClevoLaptopModule {
-    #[pin]
-    _wmi_event_driver: wmi::Registration<WmiEventDriver>,
-    #[pin]
-    _wmi_driver: wmi::Registration<WmiDriver>,
+enum ClevoLaptopModule {
+    Acpi {
+        _acpi_driver: Pin<KBox<driver::Registration<platform::Adapter<AcpiDriver>>>>,
+    },
+    Wmi {
+        _wmi_event_driver: Pin<KBox<wmi::Registration<WmiEventDriver>>>,
+        _wmi_driver: Pin<KBox<wmi::Registration<WmiDriver>>>,
+    },
 }
 
 impl kernel::InPlaceModule for ClevoLaptopModule {
     fn init(module: &'static ThisModule) -> impl PinInit<Self, Error> {
-        pin_init::pin_init_scope(move || {
-            if dmi::get_system_info(dmi::Field::BoardName)
-                .is_none_or(|board| !SUPPORTED_BOARDS.contains(&board))
-            {
-                return Err(ENODEV);
-            }
-            // SAFETY: Called once during module initialization before any driver registration or
-            // callback can access the shared event notifier.
-            unsafe { WMI_EVENT_NOTIFIER.init(c"WMI_EVENT_NOTIFIER", kernel::static_lock_class!()) };
-            Ok(try_pin_init!(Self {
-                _wmi_event_driver <- wmi::Registration::new(c"clevo-laptop-events", module),
-                _wmi_driver <- wmi::Registration::new(c"clevo-laptop", module),
-            }))
+        if dmi::get_system_info(dmi::Field::BoardName)
+            .is_none_or(|board| !SUPPORTED_BOARDS.contains(&board))
+        {
+            return Err(ENODEV);
+        }
+        if acpi::dev_present(CLEVO_ACPI_HID) {
+            let acpi_driver = KBox::pin_init(
+                driver::Registration::new(c"clevo-laptop-acpi", module),
+                GFP_KERNEL,
+            )?;
+            return Ok(Self::Acpi {
+                _acpi_driver: acpi_driver,
+            });
+        }
+        // SAFETY: Called once during module initialization before any driver registration or
+        // callback can access the shared event notifier.
+        unsafe { WMI_EVENT_NOTIFIER.init(c"WMI_EVENT_NOTIFIER", kernel::static_lock_class!()) };
+        let wmi_event_driver = KBox::pin_init(
+            wmi::Registration::new(c"clevo-laptop-events", module),
+            GFP_KERNEL,
+        )?;
+        let wmi_driver = KBox::pin_init(
+            wmi::Registration::new(c"clevo-laptop", module),
+            GFP_KERNEL,
+        )?;
+        Ok(Self::Wmi {
+            _wmi_event_driver: wmi_event_driver,
+            _wmi_driver: wmi_driver,
         })
     }
 }
 
-#[pin_data]
-struct WmiDeviceData<'bound> {
-    // Dropped first so in-flight WMI event callbacks are drained before `_led` tears down.
-    #[pin]
-    _notifier: notifier::BlockingNotifierRegistration<'static, WmiEventHandler<'bound>>,
+struct ClevoDevice<'bound> {
     ec: Arc<ClevoEc<'bound>>,
     _led: LedRegistration<'bound>,
-    _input: Arc<input::SparseInputDevice<'bound>>,
+    input: Arc<input::SparseInputDevice<'bound>>,
+}
+
+fn enable_ec_events(dev: &device::Device, ec: &ClevoEc<'_>) {
+    if let Err(e) = ec.backend.query(SetEventsEnabled) {
+        dev_warn!(dev, "Error {e:?} enabling EC events.\n");
+    }
+}
+
+fn probe_device<'bound>(
+    dev: &'bound device::Device<device::Bound>,
+    backend: EcInterface<'bound>,
+) -> Result<ClevoDevice<'bound>> {
+    backend.query(GetBiosFeatures1).map_err(|_| ENODEV)?;
+
+    // MVP: Only the NL57AU 5-step white backlight is supported.
+    if backend.detect_backlight_type()? != Some(KbBacklightType::FixedColor) {
+        return Err(ENODEV);
+    }
+    let has_white_5 = backend
+        .query(GetBiosFeatures2)
+        .is_ok_and(|feat2| feat2.has_white_only_kb_max_5());
+    if !has_white_5 {
+        return Err(ENODEV);
+    }
+
+    let initial_brightness = backend
+        .query(GetWhiteBrightness)
+        .and_then(|b| (b <= Brightness::MAX_WHITE_5).then_some(b).ok_or(ERANGE))
+        .unwrap_or_else(|e| {
+            dev_warn!(
+                dev,
+                "Error {e:?} reading keyboard brightness on initialization.\n"
+            );
+            if let Err(err) = backend.query(SetWhiteBrightness(Brightness::OFF)) {
+                dev_dbg!(dev, "Error {err:?} resetting keyboard brightness.\n");
+            }
+            Brightness::OFF
+        });
+
+    let ec = Arc::new(
+        ClevoEc {
+            backend,
+            brightness: Atomic::new(initial_brightness),
+        },
+        GFP_KERNEL,
+    )?;
+
+    let led_dev = KBox::pin_init(
+        led::DeviceBuilder::new()
+            .name(c"white:kbd_backlight")
+            .color(led::Color::White)
+            .initial_brightness(initial_brightness.raw().into())
+            .build(dev, Ok::<_, Error>(FixedColorLedOperations { ec: ec.clone() })),
+        GFP_KERNEL,
+    )?;
+
+    let input = Arc::pin_init(
+        input::Builder::new()?
+            .name(c"Clevo Keyboard")
+            .phys(c"clevo-laptop/input0")
+            .setup_sparse_keymap(&CLEVO_KEYMAP)?
+            .register(dev),
+        GFP_KERNEL,
+    )?;
+
+    Ok(ClevoDevice {
+        ec,
+        _led: LedRegistration::White5Step { _dev: led_dev },
+        input,
+    })
+}
+
+#[pin_data]
+struct WmiDeviceData<'bound> {
+    // Dropped first so in-flight WMI event callbacks are drained before `device` tears down.
+    #[pin]
+    _notifier: notifier::BlockingNotifierRegistration<'static, WmiEventHandler<'bound>>,
+    device: ClevoDevice<'bound>,
 }
 
 struct WmiDriver;
@@ -193,82 +293,19 @@ impl wmi::Driver for WmiDriver {
     ) -> impl PinInit<Self::Data<'bound>, Error> + 'bound {
         pin_init::pin_init_scope(move || {
             let backend = EcInterface::Wmi(dev);
+            let device = probe_device(dev.as_ref(), backend)?;
 
-            backend.query(GetBiosFeatures1).map_err(|_| ENODEV)?;
+            enable_ec_events(dev.as_ref(), &device.ec);
 
-            // MVP: Only the NL57AU 5-step white backlight is supported.
-            if backend.detect_backlight_type()? != Some(KbBacklightType::FixedColor) {
-                return Err(ENODEV);
-            }
-            let has_white_5 = backend
-                .query(GetBiosFeatures2)
-                .is_ok_and(|feat2| feat2.has_white_only_kb_max_5());
-            if !has_white_5 {
-                return Err(ENODEV);
-            }
-
-            let initial_brightness = backend
-                .query(GetWhiteBrightness)
-                .and_then(|b| (b <= Brightness::MAX_WHITE_5).then_some(b).ok_or(ERANGE))
-                .unwrap_or_else(|e| {
-                    dev_warn!(
-                        dev,
-                        "Error {e:?} reading keyboard brightness on initialization.\n"
-                    );
-                    if let Err(err) = backend.query(SetWhiteBrightness(Brightness::OFF)) {
-                        dev_dbg!(dev, "Error {err:?} resetting keyboard brightness.\n");
-                    }
-                    Brightness::OFF
-                });
-
-            let ec = Arc::new(
-                ClevoEc {
-                    backend,
-                    brightness: Atomic::new(initial_brightness),
-                },
-                GFP_KERNEL,
-            )?;
-
-            let led_dev = KBox::pin_init(
-                led::DeviceBuilder::new()
-                    .name(c"white:kbd_backlight")
-                    .color(led::Color::White)
-                    .initial_brightness(initial_brightness.raw().into())
-                    .build(
-                        dev.as_ref(),
-                        Ok::<_, Error>(FixedColorLedOperations { ec: ec.clone() }),
-                    ),
-                GFP_KERNEL,
-            )?;
-
-            let input = Arc::pin_init(
-                input::Builder::new()?
-                    .name(c"Clevo Keyboard")
-                    .phys(c"clevo-laptop/input0")
-                    .setup_sparse_keymap(&CLEVO_KEYMAP)?
-                    .register(dev.as_ref()),
-                GFP_KERNEL,
-            )?;
-
-            if let Err(e) = ec.backend.query(SetEventsEnabled) {
-                dev_warn!(dev, "Error {e:?} enabling EC events.\n");
-            }
-
+            let ec = device.ec.clone();
+            let input = device.input.clone();
             Ok(try_pin_init!(WmiDeviceData {
                 // SAFETY: `WmiDeviceData<'bound>` is owned by `wmi::Driver` and dropped before
                 // unbind, so the registration is never forgotten before `'bound` ends.
                 _notifier <- unsafe {
-                    WMI_EVENT_NOTIFIER.register(
-                        0,
-                        WmiEventHandler {
-                            ec: ec.clone(),
-                            input: input.clone(),
-                        },
-                    )
+                    WMI_EVENT_NOTIFIER.register(0, WmiEventHandler { ec, input })
                 },
-                ec,
-                _led: LedRegistration::White5Step { _dev: led_dev },
-                _input: input,
+                device,
             }))
         })
     }
@@ -277,9 +314,41 @@ impl wmi::Driver for WmiDriver {
         dev: &'bound wmi::Device<device::Bound>,
         data: Pin<&Self::Data<'bound>>,
     ) -> Result {
-        let brightness = data.ec.brightness.load(Relaxed);
+        let brightness = data.device.ec.brightness.load(Relaxed);
         restore_wmi_state(dev, brightness);
         Ok(())
+    }
+}
+
+struct AcpiDriver;
+
+kernel::acpi_device_table!(
+    ACPI_TABLE,
+    <AcpiDriver as platform::Driver>::IdInfo,
+    [(acpi::DeviceId::new(CLEVO_ACPI_HID), ())]
+);
+
+impl platform::Driver for AcpiDriver {
+    type IdInfo = ();
+    type Data<'bound> = ClevoDevice<'bound>;
+    const ACPI_ID_TABLE: Option<acpi::IdTable<Self::IdInfo>> = Some(&ACPI_TABLE);
+
+    fn probe<'bound>(
+        dev: &'bound platform::Device<device::Core<'_>>,
+        _id_info: Option<&'bound Self::IdInfo>,
+    ) -> impl PinInit<Self::Data<'bound>, Error> + 'bound {
+        let adev = acpi::Device::companion(dev.as_ref()).ok_or(ENODEV)?;
+        let dsm_guid = acpi::Guid::parse(CLEVO_ACPI_DSM_UUID)?;
+        let device = probe_device(
+            dev.as_ref(),
+            EcInterface::Acpi {
+                dev: dev.as_ref().into(),
+                adev,
+                dsm_guid,
+            },
+        )?;
+        enable_ec_events(dev.as_ref(), &device.ec);
+        Ok(device)
     }
 }
 
@@ -347,11 +416,17 @@ impl<'bound, const MAX_BRIGHTNESS: u8> LedOps for FixedColorLedOperations<'bound
 /// Interface to Clevo Embedded Controller.
 enum EcInterface<'bound> {
     Wmi(&'bound wmi::Device<device::Bound>),
+    Acpi {
+        dev: ARef<device::Device>,
+        adev: ARef<acpi::Device>,
+        dsm_guid: acpi::Guid,
+    },
 }
 impl EcInterface<'_> {
     fn as_dev(&self) -> &device::Device {
         match self {
             Self::Wmi(wdev) => wdev.as_ref(),
+            Self::Acpi { dev, .. } => dev,
         }
     }
 
@@ -401,6 +476,24 @@ impl EcInterface<'_> {
                     core::mem::size_of::<Q::Output>(),
                 )?;
                 Q::deserialize_output(&buf)
+            }
+            Self::Acpi { adev, dsm_guid, .. } => {
+                let EcMethodArgs::Scalar(val) = *arg;
+                let arg_obj = acpi::Object::integer(val.into());
+                let pkg = acpi::Object::package(core::slice::from_ref(&arg_obj))?;
+                let out = adev.evaluate_dsm(dsm_guid, 0, cmd.into(), Some(&pkg))?;
+                let obj = out.as_object();
+                if Q::expects_buffer() {
+                    let bytes = obj.as_buffer().ok_or(ENODATA)?;
+                    Q::deserialize_output(bytes)
+                } else if let Some(val) = obj.as_integer() {
+                    let bytes = val.to_le_bytes();
+                    Q::deserialize_output(&bytes)
+                } else if let Some(bytes) = obj.as_buffer() {
+                    Q::deserialize_output(bytes)
+                } else {
+                    Err(ENODATA)
+                }
             }
         })
     }
@@ -596,6 +689,9 @@ impl EcQuery for GetSpecs {
     }
     fn args(&self) -> EcMethodArgs {
         EcMethodArgs::Scalar(0)
+    }
+    fn expects_buffer() -> bool {
+        true
     }
     fn deserialize_output(output: &[u8]) -> Result<Self::Output> {
         let (specs, _) = Specs::read_from_prefix(output).map_err(|_| ENODATA)?;
