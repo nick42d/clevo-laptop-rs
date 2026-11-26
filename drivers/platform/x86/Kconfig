@@ -1063,17 +1063,18 @@ config CLEVO_LAPTOP
 	tristate "Clevo Laptop Platform Driver"
 	depends on RUST
 	depends on ACPI
+	depends on ACPI_BATTERY
 	depends on ACPI_WMI=y
 	depends on DMI
 	depends on INPUT=y
 	depends on LEDS_CLASS=y
+	depends on POWER_SUPPLY
 	select INPUT_SPARSEKMAP
 	help
-	  This driver provides platform support for Clevo barebones
-	  laptops. Currently only Clevo NLx0AU boards (e.g. Metabox Edge
-	  NL57AU) with a 5-step white keyboard backlight are supported
-	  over WMI. It is intended to be extended with additional Clevo
-	  models and EC features over time.
+	  This driver provides platform support for Clevo barebones over
+	  ACPI and WMI, including the 5-step white keyboard backlight,
+	  hotkeys, and FlexiCharger battery charge thresholds on supported
+	  boards (e.g. Clevo NLx0AU / Metabox Edge NL57AU).
 
 	  To compile this driver as a module, choose M here: the module
 	  will be called clevo-laptop.
