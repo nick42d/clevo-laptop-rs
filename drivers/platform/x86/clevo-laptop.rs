@@ -30,6 +30,7 @@ use kernel::{
         NotifyResult, //
     },
     platform,
+    platform_profile,
     power_supply,
     prelude::*,
     sync::{
@@ -78,6 +79,13 @@ const CLEVO_EC_CMD_GET_FANINFO2: u8 = 0x64;
 const CLEVO_EC_CMD_GET_FANINFO3: u8 = 0x6E;
 const CLEVO_EC_CMD_SET_FANSPEED_VALUE: u8 = 0x68;
 const CLEVO_EC_CMD_SET_FANSPEED_AUTO: u8 = 0x69;
+const CLEVO_EC_CMD_OPT: u8 = 0x79;
+const CLEVO_EC_OPT_SUB_SET_PERF_PROFILE: u32 = 0x19;
+const CLEVO_PERF_PROFILE_QUIET: u32 = 0x00;
+const CLEVO_PERF_PROFILE_LOW_POWER: u32 = 0x01;
+const CLEVO_PERF_PROFILE_PERFORMANCE: u32 = 0x02;
+const CLEVO_PERF_PROFILE_BALANCED: u32 = 0x03;
+const CLEVO_PERF_PROFILE_UNSET: u32 = 0xFF;
 const CLEVO_MAX_FANS: usize = 3;
 const CLEVO_FAN_AUTO_ALL: u32 = 0x0F;
 const CLEVO_FAN_MIN_ON_DUTY: u8 = 63;
@@ -122,7 +130,7 @@ module! {
     type: ClevoLaptopModule,
     name: "clevo-laptop",
     authors: ["Nick Dowsett <nick42d@gmail.com>"],
-    description: "Clevo Laptop Platform Driver (Keyboard Backlight, Hotkeys, Battery Thresholds)",
+    description: "Clevo Laptop Platform Driver (Keyboard Backlight, Hotkeys, Battery Thresholds, Fans, Profiles)",
     license: "GPL",
 }
 
@@ -197,6 +205,7 @@ struct ClevoEc<'bound> {
     fans_manual: Atomic<u32>,
     #[pin]
     fan_lock: Mutex<()>,
+    profile: Atomic<u32>,
     flexi_protocol: Option<FlexiProtocol>,
     #[pin]
     flexi_lock: Mutex<()>,
@@ -228,6 +237,12 @@ impl ClevoEc<'_> {
         let brightness = self.brightness.load(Relaxed);
         if let Err(e) = self.backend.query(SetWhiteBrightness(brightness)) {
             dev_warn!(dev, "Error {e:?} restoring keyboard brightness on resume.\n");
+        }
+        let profile = self.profile.load(Relaxed);
+        if profile != CLEVO_PERF_PROFILE_UNSET {
+            if let Err(e) = self.backend.query(SetPerformanceProfile(profile)) {
+                dev_warn!(dev, "Error {e:?} restoring performance profile on resume.\n");
+            }
         }
     }
 
@@ -366,7 +381,11 @@ fn reset_wmi_fans_auto(dev: &wmi::Device<device::Bound>, ec: &ClevoEc<'_>) {
     }
 }
 
-fn restore_wmi_state(dev: &wmi::Device<device::Bound>, brightness: Brightness) {
+fn restore_wmi_state(
+    dev: &wmi::Device<device::Bound>,
+    brightness: Brightness,
+    profile: Option<u32>,
+) {
     if let Err(e) = EcInterface::query_wmi_bound(dev, SetEventsEnabled) {
         dev_warn!(dev.as_ref(), "Error {e:?} enabling EC events on resume.\n");
     }
@@ -375,6 +394,14 @@ fn restore_wmi_state(dev: &wmi::Device<device::Bound>, brightness: Brightness) {
             dev.as_ref(),
             "Error {e:?} restoring keyboard brightness on resume.\n"
         );
+    }
+    if let Some(code) = profile {
+        if let Err(e) = EcInterface::query_wmi_bound(dev, SetPerformanceProfile(code)) {
+            dev_warn!(
+                dev.as_ref(),
+                "Error {e:?} restoring performance profile on resume.\n"
+            );
+        }
     }
 }
 
@@ -695,12 +722,48 @@ impl hwmon::ChipOps for ClevoHwmon<'_> {
     }
 }
 
+struct ClevoPlatformProfile<'bound> {
+    ec: Arc<ClevoEc<'bound>>,
+}
+
+impl platform_profile::ProfileOps for ClevoPlatformProfile<'_> {
+    const NAME: &'static CStr = c"clevo-laptop";
+    const CHOICES: platform_profile::ProfileChoices = platform_profile::ProfileChoices::EMPTY
+        .with(platform_profile::Profile::Quiet)
+        .with(platform_profile::Profile::LowPower)
+        .with(platform_profile::Profile::Balanced)
+        .with(platform_profile::Profile::Performance);
+
+    fn profile_get(&self) -> Result<platform_profile::Profile> {
+        Ok(match self.ec.profile.load(Relaxed) {
+            CLEVO_PERF_PROFILE_QUIET => platform_profile::Profile::Quiet,
+            CLEVO_PERF_PROFILE_LOW_POWER => platform_profile::Profile::LowPower,
+            CLEVO_PERF_PROFILE_BALANCED => platform_profile::Profile::Balanced,
+            _ => platform_profile::Profile::Performance,
+        })
+    }
+
+    fn profile_set(&self, profile: platform_profile::Profile) -> Result {
+        let code = match profile {
+            platform_profile::Profile::Quiet => CLEVO_PERF_PROFILE_QUIET,
+            platform_profile::Profile::LowPower => CLEVO_PERF_PROFILE_LOW_POWER,
+            platform_profile::Profile::Balanced => CLEVO_PERF_PROFILE_BALANCED,
+            platform_profile::Profile::Performance => CLEVO_PERF_PROFILE_PERFORMANCE,
+            _ => return Err(EOPNOTSUPP),
+        };
+        self.ec.backend.query(SetPerformanceProfile(code))?;
+        self.ec.profile.store(code, Relaxed);
+        Ok(())
+    }
+}
+
 struct ClevoDevice<'bound> {
     ec: Arc<ClevoEc<'bound>>,
     led: Arc<LedRegistration<'bound>>,
     input: Arc<input::SparseInputDevice<'bound>>,
     _battery_hook: Option<acpi::BatteryHook<'bound, FlexiBatteryHook<'bound>>>,
     _hwmon: Option<hwmon::Device<'bound, ClevoHwmon<'bound>>>,
+    _platform_profile: Option<platform_profile::Device<'bound, ClevoPlatformProfile<'bound>>>,
 }
 
 fn enable_ec_events(dev: &device::Device, ec: &ClevoEc<'_>) {
@@ -749,6 +812,7 @@ fn probe_device<'bound>(
             brightness_lock <- new_mutex!(()),
             fans_manual: Atomic::new(0),
             fan_lock <- new_mutex!(()),
+            profile: Atomic::new(CLEVO_PERF_PROFILE_UNSET),
             flexi_protocol,
             flexi_lock <- new_mutex!(()),
         }),
@@ -812,12 +876,36 @@ fn probe_device<'bound>(
         None
     };
 
+    let platform_profile = match ec
+        .backend
+        .query(SetPerformanceProfile(CLEVO_PERF_PROFILE_PERFORMANCE))
+    {
+        Ok(()) => {
+            ec.profile.store(CLEVO_PERF_PROFILE_PERFORMANCE, Relaxed);
+            match platform_profile::Device::register(
+                dev,
+                Ok::<_, Error>(ClevoPlatformProfile { ec: ec.clone() }),
+            ) {
+                Ok(pp) => Some(pp),
+                Err(e) => {
+                    dev_warn!(dev, "Error {e:?} registering platform profile.\n");
+                    None
+                }
+            }
+        }
+        Err(e) => {
+            dev_warn!(dev, "Error {e:?} initializing platform profile.\n");
+            None
+        }
+    };
+
     Ok(ClevoDevice {
         ec,
         led,
         input,
         _battery_hook: battery_hook,
         _hwmon: hwmon,
+        _platform_profile: platform_profile,
     })
 }
 
@@ -878,7 +966,9 @@ impl wmi::Driver for WmiDriver {
         }
         let _guard = data.device.ec.brightness_lock.lock();
         let brightness = data.device.ec.brightness.load(Relaxed);
-        restore_wmi_state(dev, brightness);
+        let raw_profile = data.device.ec.profile.load(Relaxed);
+        let profile = (raw_profile != CLEVO_PERF_PROFILE_UNSET).then_some(raw_profile);
+        restore_wmi_state(dev, brightness, profile);
         Ok(())
     }
 }
@@ -1562,6 +1652,24 @@ impl EcQuery for SetFansAuto {
     }
     fn args(&self) -> Result<EcMethodArgs> {
         Ok(EcMethodArgs::Scalar(self.0))
+    }
+    fn deserialize_output(_output: &[u8]) -> Result<Self::Output> {
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SetPerformanceProfile(u32);
+
+impl EcQuery for SetPerformanceProfile {
+    type Output = ();
+    fn cmd(&self) -> u8 {
+        CLEVO_EC_CMD_OPT
+    }
+    fn args(&self) -> Result<EcMethodArgs> {
+        Ok(EcMethodArgs::Scalar(
+            (CLEVO_EC_OPT_SUB_SET_PERF_PROFILE << 24) | (self.0 & 0xFF),
+        ))
     }
     fn deserialize_output(_output: &[u8]) -> Result<Self::Output> {
         Ok(())
