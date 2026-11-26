@@ -29,6 +29,7 @@ use kernel::{
         NotifyResult, //
     },
     platform,
+    power_supply,
     prelude::*,
     sync::{
         aref::ARef,
@@ -37,7 +38,9 @@ use kernel::{
             AtomicType,
             Relaxed, //
         },
-        Arc, //
+        new_mutex,
+        Arc,
+        Mutex, //
     },
     time::{
         delay::fsleep,
@@ -64,10 +67,31 @@ const CLEVO_EC_CMD_GET_BIOS_FEATURES_2: u8 = 0x7A;
 const CLEVO_EC_CMD_SET_KB_WHITE_LEDS: u8 = 0x27;
 const CLEVO_EC_CMD_GET_KB_WHITE_LEDS: u8 = 0x3D;
 const CLEVO_EC_CMD_SET_EVENTS_ENABLED: u8 = 0x46;
+const CLEVO_EC_CMD_CC4: u8 = 0x04;
+const CLEVO_EC_CC4_SUBCMD_FLEXI_READ: u32 = 0x1E;
+const CLEVO_EC_CC4_SUBCMD_FLEXI_WRITE: u8 = 0x1F;
+const CLEVO_EC_CMD_LEGACY_FLEXI_WRITE: u8 = 0x76;
+const CLEVO_EC_CMD_LEGACY_FLEXI_READ: u8 = 0x77;
 const CLEVO_BIOS_FEATURE_CODE_WHITE_ONLY_KB: u32 = 0x4000_0000;
 const CLEVO_BIOS_FEATURE_CODE_3_ZONE_RGB_KB: u32 = 0x0040_0000;
 const CLEVO_BIOS_FEATURE_CODE_WHITE_ONLY_KB_MAX_5: u32 = 0x4000;
 const CLEVO_EC_WMI_INSTANCE: u8 = 0;
+
+const LEGACY_FLEXI_EXCLUDED_BOARDS: &[&CStr] = &[
+    c"N24_25BU",
+    c"L14xMU",
+    c"N141CU",
+    c"NH5xAx",
+    c"NL5xNU",
+    c"P95xER",
+    c"PCX0DX",
+    c"PD5x_7xPNP_PNR_PNN_PNT",
+    c"X170SM",
+    c"NS50MU",
+    c"NS50_70MU",
+];
+const FLEXI_START_VALUES: &[u8] = &[40, 50, 60, 70, 80, 95];
+const FLEXI_END_VALUES: &[u8] = &[60, 70, 80, 90, 100];
 
 const CLEVO_KEYMAP: input::Keymap<10> = input::Keymap::new([
     input::KeyEntry::key(0x81, input::KeyCode::KBDILLUMDOWN),
@@ -86,7 +110,7 @@ module! {
     type: ClevoLaptopModule,
     name: "clevo-laptop",
     authors: ["Nick Dowsett <nick42d@gmail.com>"],
-    description: "Clevo Laptop Driver (Keyboard Backlight)",
+    description: "Clevo Laptop Platform Driver (Keyboard Backlight, Hotkeys, Battery Thresholds)",
     license: "GPL",
 }
 
@@ -100,7 +124,7 @@ trait EcQuery {
     /// EC method code.
     fn cmd(&self) -> u8;
     /// EC method args.
-    fn args(&self) -> EcMethodArgs;
+    fn args(&self) -> Result<EcMethodArgs>;
     fn expects_buffer() -> bool {
         false
     }
@@ -108,9 +132,57 @@ trait EcQuery {
     fn deserialize_output(output: &[u8]) -> Result<Self::Output>;
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum FlexiProtocol {
+    Cc4,
+    Legacy,
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+struct FlexiState {
+    status: u8,
+    start: u8,
+    end: u8,
+}
+
+fn find_closest(value: u8, choices: &[u8]) -> u8 {
+    choices
+        .iter()
+        .copied()
+        .min_by_key(|&c| (c.abs_diff(value), core::cmp::Reverse(c)))
+        .unwrap_or(value)
+}
+
+fn detect_flexi_protocol(backend: &EcInterface<'_>) -> Option<FlexiProtocol> {
+    if matches!(backend, EcInterface::Acpi { .. }) && backend.query(Cc4FlexiRead).is_ok() {
+        return Some(FlexiProtocol::Cc4);
+    }
+    if let Some(board) = dmi::get_system_info(dmi::Field::BoardName) {
+        let board_bytes = board.to_bytes();
+        if LEGACY_FLEXI_EXCLUDED_BOARDS
+            .iter()
+            .any(|pat| board_bytes.windows(pat.to_bytes().len()).any(|w| w == pat.to_bytes()))
+        {
+            return None;
+        }
+    }
+    let val = backend.query(LegacyFlexiRead).ok()?;
+    let res = backend
+        .query(LegacyFlexiWriteThresholds {
+            start: (val >> 8) as u8,
+            end: (val >> 16) as u8,
+        })
+        .ok()?;
+    (res == u32::from(CLEVO_EC_CMD_LEGACY_FLEXI_WRITE)).then_some(FlexiProtocol::Legacy)
+}
+
+#[pin_data]
 struct ClevoEc<'bound> {
     backend: EcInterface<'bound>,
     brightness: Atomic<Brightness>,
+    flexi_protocol: Option<FlexiProtocol>,
+    #[pin]
+    flexi_lock: Mutex<()>,
 }
 
 impl ClevoEc<'_> {
@@ -123,6 +195,75 @@ impl ClevoEc<'_> {
         if let Err(e) = self.backend.query(SetWhiteBrightness(brightness)) {
             dev_warn!(dev, "Error {e:?} restoring keyboard brightness on resume.\n");
         }
+    }
+
+    fn read_flexi_unlocked(&self) -> Result<FlexiState> {
+        match self.flexi_protocol {
+            Some(FlexiProtocol::Cc4) => self.backend.query(Cc4FlexiRead),
+            Some(FlexiProtocol::Legacy) => {
+                let val = self.backend.query(LegacyFlexiRead)?;
+                Ok(FlexiState {
+                    status: (val & 0x01) as u8,
+                    start: ((val >> 8) & 0xff) as u8,
+                    end: ((val >> 16) & 0xff) as u8,
+                })
+            }
+            None => Err(ENODEV),
+        }
+    }
+
+    fn read_flexi(&self) -> Result<FlexiState> {
+        let _guard = self.flexi_lock.lock();
+        self.read_flexi_unlocked()
+    }
+
+    fn update_flexi(
+        &self,
+        new_start: Option<u8>,
+        new_end: Option<u8>,
+        new_status: Option<u8>,
+    ) -> Result {
+        let protocol = self.flexi_protocol.ok_or(ENODEV)?;
+        let snapped_start = match new_start {
+            Some(v) if (0..=100).contains(&v) => Some(find_closest(v, FLEXI_START_VALUES)),
+            Some(_) => return Err(EINVAL),
+            None => None,
+        };
+        let snapped_end = match new_end {
+            Some(v) if (0..=100).contains(&v) => Some(find_closest(v, FLEXI_END_VALUES)),
+            Some(_) => return Err(EINVAL),
+            None => None,
+        };
+
+        let _guard = self.flexi_lock.lock();
+        let state = self.read_flexi_unlocked()?;
+        let start = snapped_start.unwrap_or_else(|| {
+            if protocol == FlexiProtocol::Legacy && state.start == 0 {
+                FLEXI_START_VALUES[0]
+            } else {
+                state.start
+            }
+        });
+        let end = snapped_end.unwrap_or_else(|| {
+            if protocol == FlexiProtocol::Legacy && state.end == 0 {
+                100
+            } else {
+                state.end
+            }
+        });
+        let status = new_status.unwrap_or(state.status);
+
+        match protocol {
+            FlexiProtocol::Cc4 => {
+                self.backend.query(Cc4FlexiWrite { status, start, end })?;
+            }
+            FlexiProtocol::Legacy => {
+                self.backend
+                    .query(LegacyFlexiWriteThresholds { start, end })?;
+                self.backend.query(LegacyFlexiWriteStatus { status })?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -209,10 +350,138 @@ impl kernel::InPlaceModule for ClevoLaptopModule {
     }
 }
 
+struct FlexiChargerExt<'bound> {
+    ec: Arc<ClevoEc<'bound>>,
+}
+
+impl power_supply::ExtensionOps for FlexiChargerExt<'_> {
+    const NAME: &'static CStr = c"clevo-laptop";
+    const PROPERTIES: &'static [power_supply::Property] = &[
+        power_supply::Property::ChargeType,
+        power_supply::Property::ChargeTypes,
+        power_supply::Property::ChargeControlStartThreshold,
+        power_supply::Property::ChargeControlEndThreshold,
+    ];
+    const CHARGE_TYPES: u32 =
+        power_supply::ChargeType::Standard.bit() | power_supply::ChargeType::Custom.bit();
+
+    fn get_property(
+        &self,
+        _psy: &power_supply::PowerSupply,
+        prop: power_supply::Property,
+    ) -> Result<i32> {
+        let state = self.ec.read_flexi()?;
+        match prop {
+            power_supply::Property::ChargeType | power_supply::Property::ChargeTypes => {
+                Ok(if (state.status & 0x01) == 1 {
+                    power_supply::ChargeType::Custom as i32
+                } else {
+                    power_supply::ChargeType::Standard as i32
+                })
+            }
+            power_supply::Property::ChargeControlStartThreshold => Ok(i32::from(state.start)),
+            power_supply::Property::ChargeControlEndThreshold => Ok(i32::from(state.end)),
+            _ => Err(EINVAL),
+        }
+    }
+
+    fn set_property(
+        &self,
+        _psy: &power_supply::PowerSupply,
+        prop: power_supply::Property,
+        val: i32,
+    ) -> Result {
+        match prop {
+            power_supply::Property::ChargeType | power_supply::Property::ChargeTypes => {
+                let status = match power_supply::ChargeType::try_from_raw(val) {
+                    Some(power_supply::ChargeType::Standard) => 0,
+                    Some(power_supply::ChargeType::Custom) => 1,
+                    _ => return Err(EINVAL),
+                };
+                self.ec.update_flexi(None, None, Some(status))
+            }
+            power_supply::Property::ChargeControlStartThreshold => {
+                let val = u8::try_from(val).map_err(|_| EINVAL)?;
+                self.ec.update_flexi(Some(val), None, None)
+            }
+            power_supply::Property::ChargeControlEndThreshold => {
+                let val = u8::try_from(val).map_err(|_| EINVAL)?;
+                self.ec.update_flexi(None, Some(val), None)
+            }
+            _ => Err(EINVAL),
+        }
+    }
+
+    fn property_is_writeable(
+        &self,
+        _psy: &power_supply::PowerSupply,
+        prop: power_supply::Property,
+    ) -> bool {
+        matches!(
+            prop,
+            power_supply::Property::ChargeType
+                | power_supply::Property::ChargeTypes
+                | power_supply::Property::ChargeControlStartThreshold
+                | power_supply::Property::ChargeControlEndThreshold
+        )
+    }
+}
+
+struct FlexiBatteryHook<'bound> {
+    ec: Arc<ClevoEc<'bound>>,
+    regs: Arc<Mutex<KVec<power_supply::ExtensionRegistration<FlexiChargerExt<'bound>>>>>,
+}
+
+impl acpi::BatteryHookOps for FlexiBatteryHook<'_> {
+    const NAME: &'static CStr = c"clevo-laptop";
+
+    fn add_battery(&self, psy: &power_supply::PowerSupply) -> Result {
+        // SAFETY: The battery hook add callback only receives live registered power supplies,
+        // the matching removal callback drops the stored extension registration before the battery
+        // subsystem unregisters the power supply, and hook unregistration drains all registered
+        // batteries before drop.
+        let reg = unsafe {
+            power_supply::ExtensionRegistration::register(
+                psy,
+                self.ec.backend.as_dev(),
+                FlexiChargerExt {
+                    ec: self.ec.clone(),
+                },
+            )
+        }?;
+        let failed = {
+            let mut regs = self.regs.lock();
+            if regs.reserve(1, GFP_KERNEL).is_ok() {
+                regs.push_within_capacity(reg).ok();
+                None
+            } else {
+                Some(reg)
+            }
+        };
+        if let Some(reg) = failed {
+            drop(reg);
+            return Err(ENOMEM);
+        }
+        Ok(())
+    }
+
+    fn remove_battery(&self, psy: &power_supply::PowerSupply) -> Result {
+        let removed = {
+            let mut regs = self.regs.lock();
+            regs.iter()
+                .position(|r| core::ptr::eq(r.power_supply(), psy))
+                .map(|idx| regs.remove(idx))
+        };
+        drop(removed);
+        Ok(())
+    }
+}
+
 struct ClevoDevice<'bound> {
     ec: Arc<ClevoEc<'bound>>,
     _led: LedRegistration<'bound>,
     input: Arc<input::SparseInputDevice<'bound>>,
+    _battery_hook: Option<acpi::BatteryHook<'bound, FlexiBatteryHook<'bound>>>,
 }
 
 fn enable_ec_events(dev: &device::Device, ec: &ClevoEc<'_>) {
@@ -252,11 +521,15 @@ fn probe_device<'bound>(
             Brightness::OFF
         });
 
-    let ec = Arc::new(
-        ClevoEc {
+    let flexi_protocol = detect_flexi_protocol(&backend);
+
+    let ec = Arc::pin_init(
+        try_pin_init!(ClevoEc {
             backend,
             brightness: Atomic::new(initial_brightness),
-        },
+            flexi_protocol,
+            flexi_lock <- new_mutex!(()),
+        }),
         GFP_KERNEL,
     )?;
 
@@ -278,10 +551,24 @@ fn probe_device<'bound>(
         GFP_KERNEL,
     )?;
 
+    let battery_hook = if ec.flexi_protocol.is_some() {
+        let regs = Arc::pin_init(new_mutex!(KVec::new()), GFP_KERNEL)?;
+        Some(acpi::BatteryHook::register(
+            dev,
+            FlexiBatteryHook {
+                ec: ec.clone(),
+                regs,
+            },
+        )?)
+    } else {
+        None
+    };
+
     Ok(ClevoDevice {
         ec,
         _led: LedRegistration::White5Step { _dev: led_dev },
         input,
+        _battery_hook: battery_hook,
     })
 }
 
@@ -505,7 +792,7 @@ impl EcInterface<'_> {
         F: FnOnce(u8, &EcMethodArgs) -> Result<Q::Output>,
     {
         let cmd = query.cmd();
-        let arg = query.args();
+        let arg = query.args()?;
 
         dev_dbg!(dev, "ec cmd {query:?} method_id 0x{cmd:02x} arg {arg:x?}\n");
         let res = invoke(cmd, &arg)?;
@@ -519,10 +806,14 @@ impl EcInterface<'_> {
         Q::Output: core::fmt::Debug,
     {
         Self::query_with(wdev.as_ref(), query, |cmd, arg| {
+            let bytes = match arg {
+                EcMethodArgs::Scalar(val) => val.as_bytes(),
+                EcMethodArgs::PkgBuf(_) => return Err(EOPNOTSUPP),
+            };
             let buf = wdev.invoke_method(
                 CLEVO_EC_WMI_INSTANCE,
                 cmd.into(),
-                arg.as_bytes(),
+                bytes,
                 core::mem::size_of::<Q::Output>(),
             )?;
             Q::deserialize_output(&buf)
@@ -537,17 +828,23 @@ impl EcInterface<'_> {
     {
         Self::query_with(self.as_dev(), query, |cmd, arg| match self {
             Self::Wmi(wdev) => {
+                let bytes = match arg {
+                    EcMethodArgs::Scalar(val) => val.as_bytes(),
+                    EcMethodArgs::PkgBuf(_) => return Err(EOPNOTSUPP),
+                };
                 let buf = wdev.invoke_method(
                     CLEVO_EC_WMI_INSTANCE,
                     cmd.into(),
-                    arg.as_bytes(),
+                    bytes,
                     core::mem::size_of::<Q::Output>(),
                 )?;
                 Q::deserialize_output(&buf)
             }
             Self::Acpi { adev, dsm_guid, .. } => {
-                let EcMethodArgs::Scalar(val) = *arg;
-                let arg_obj = acpi::Object::integer(val.into());
+                let arg_obj = match arg {
+                    EcMethodArgs::Scalar(val) => acpi::Object::integer((*val).into()),
+                    EcMethodArgs::PkgBuf(buf) => acpi::Object::buffer(&**buf)?,
+                };
                 let pkg = acpi::Object::package(core::slice::from_ref(&arg_obj))?;
                 let out = adev.evaluate_dsm(dsm_guid, 0, cmd.into(), Some(&pkg))?;
                 let obj = out.as_object();
@@ -641,9 +938,23 @@ impl KbBacklightType {
 }
 
 /// Args for a command sent to the EC.
-#[derive(Debug)]
 enum EcMethodArgs {
     Scalar(u32),
+    PkgBuf(KBox<[u8; 0xff]>),
+}
+impl core::fmt::Debug for EcMethodArgs {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Scalar(val) => f.debug_tuple("Scalar").field(val).finish(),
+            Self::PkgBuf(buf) => f
+                .debug_tuple("PkgBuf")
+                .field(&format_args!(
+                    "[{:02x?}, {:02x?}, {:02x?}, {:02x?}, ..]",
+                    buf[0], buf[1], buf[2], buf[3]
+                ))
+                .finish(),
+        }
+    }
 }
 impl EcMethodArgs {
     /// Convert to the type expected by the EC.
@@ -651,6 +962,7 @@ impl EcMethodArgs {
         match self {
             // Clevo EC expects little-endian integers; x86 is always little-endian.
             Self::Scalar(val) => val.as_bytes(),
+            Self::PkgBuf(buf) => &**buf,
         }
     }
 }
@@ -675,8 +987,8 @@ impl EcQuery for GetEvent {
     fn cmd(&self) -> u8 {
         CLEVO_EC_CMD_GET_EVENT
     }
-    fn args(&self) -> EcMethodArgs {
-        EcMethodArgs::Scalar(0)
+    fn args(&self) -> Result<EcMethodArgs> {
+        Ok(EcMethodArgs::Scalar(0))
     }
     fn deserialize_output(output: &[u8]) -> Result<Self::Output> {
         let (val, _) = u32::read_from_prefix(output).map_err(|_| ENODATA)?;
@@ -688,8 +1000,8 @@ impl EcQuery for SetWhiteBrightness {
     fn cmd(&self) -> u8 {
         CLEVO_EC_CMD_SET_KB_WHITE_LEDS
     }
-    fn args(&self) -> EcMethodArgs {
-        EcMethodArgs::Scalar(self.0.raw().into())
+    fn args(&self) -> Result<EcMethodArgs> {
+        Ok(EcMethodArgs::Scalar(self.0.raw().into()))
     }
     fn deserialize_output(_output: &[u8]) -> Result<Self::Output> {
         Ok(())
@@ -700,8 +1012,8 @@ impl EcQuery for GetWhiteBrightness {
     fn cmd(&self) -> u8 {
         CLEVO_EC_CMD_GET_KB_WHITE_LEDS
     }
-    fn args(&self) -> EcMethodArgs {
-        EcMethodArgs::Scalar(0)
+    fn args(&self) -> Result<EcMethodArgs> {
+        Ok(EcMethodArgs::Scalar(0))
     }
     fn deserialize_output(output: &[u8]) -> Result<Self::Output> {
         let (raw, _) = u32::read_from_prefix(output).map_err(|_| ENODATA)?;
@@ -714,8 +1026,8 @@ impl EcQuery for SetEventsEnabled {
     fn cmd(&self) -> u8 {
         CLEVO_EC_CMD_SET_EVENTS_ENABLED
     }
-    fn args(&self) -> EcMethodArgs {
-        EcMethodArgs::Scalar(0)
+    fn args(&self) -> Result<EcMethodArgs> {
+        Ok(EcMethodArgs::Scalar(0))
     }
     fn deserialize_output(_output: &[u8]) -> Result<Self::Output> {
         Ok(())
@@ -726,8 +1038,8 @@ impl EcQuery for GetBiosFeatures1 {
     fn cmd(&self) -> u8 {
         CLEVO_EC_CMD_GET_BIOS_FEATURES_1
     }
-    fn args(&self) -> EcMethodArgs {
-        EcMethodArgs::Scalar(0)
+    fn args(&self) -> Result<EcMethodArgs> {
+        Ok(EcMethodArgs::Scalar(0))
     }
     fn deserialize_output(output: &[u8]) -> Result<Self::Output> {
         let (feat, _) = BiosFeatures1::read_from_prefix(output).map_err(|_| ENODATA)?;
@@ -742,8 +1054,8 @@ impl EcQuery for GetBiosFeatures2 {
     fn cmd(&self) -> u8 {
         CLEVO_EC_CMD_GET_BIOS_FEATURES_2
     }
-    fn args(&self) -> EcMethodArgs {
-        EcMethodArgs::Scalar(0)
+    fn args(&self) -> Result<EcMethodArgs> {
+        Ok(EcMethodArgs::Scalar(0))
     }
     fn deserialize_output(output: &[u8]) -> Result<Self::Output> {
         let (feat, _) = BiosFeatures2::read_from_prefix(output).map_err(|_| ENODATA)?;
@@ -755,8 +1067,8 @@ impl EcQuery for GetSpecs {
     fn cmd(&self) -> u8 {
         CLEVO_EC_CMD_GET_SPECS
     }
-    fn args(&self) -> EcMethodArgs {
-        EcMethodArgs::Scalar(0)
+    fn args(&self) -> Result<EcMethodArgs> {
+        Ok(EcMethodArgs::Scalar(0))
     }
     fn expects_buffer() -> bool {
         true
@@ -791,5 +1103,114 @@ impl BiosFeatures2 {
 impl Specs {
     const fn kb_backlight_type(&self) -> Result<Option<KbBacklightType>, u8> {
         KbBacklightType::from_raw(self.0[0x0F])
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Cc4FlexiRead;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Cc4FlexiWrite {
+    status: u8,
+    start: u8,
+    end: u8,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LegacyFlexiRead;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LegacyFlexiWriteThresholds {
+    start: u8,
+    end: u8,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LegacyFlexiWriteStatus {
+    status: u8,
+}
+
+impl EcQuery for Cc4FlexiRead {
+    type Output = FlexiState;
+    fn cmd(&self) -> u8 {
+        CLEVO_EC_CMD_CC4
+    }
+    fn args(&self) -> Result<EcMethodArgs> {
+        Ok(EcMethodArgs::Scalar(CLEVO_EC_CC4_SUBCMD_FLEXI_READ))
+    }
+    fn expects_buffer() -> bool {
+        true
+    }
+    fn deserialize_output(output: &[u8]) -> Result<Self::Output> {
+        if output.len() < 3 {
+            return Err(ENODATA);
+        }
+        if output[1] == 0 && output[2] == 0 {
+            return Err(ENODEV);
+        }
+        Ok(FlexiState {
+            status: output[0],
+            start: output[1],
+            end: output[2],
+        })
+    }
+}
+
+impl EcQuery for Cc4FlexiWrite {
+    type Output = ();
+    fn cmd(&self) -> u8 {
+        CLEVO_EC_CMD_CC4
+    }
+    fn args(&self) -> Result<EcMethodArgs> {
+        let mut buf = KBox::new([0u8; 0xff], GFP_KERNEL)?;
+        buf[0] = CLEVO_EC_CC4_SUBCMD_FLEXI_WRITE;
+        buf[1] = self.status;
+        buf[2] = self.start;
+        buf[3] = self.end;
+        Ok(EcMethodArgs::PkgBuf(buf))
+    }
+    fn deserialize_output(_output: &[u8]) -> Result<Self::Output> {
+        Ok(())
+    }
+}
+
+impl EcQuery for LegacyFlexiRead {
+    type Output = u32;
+    fn cmd(&self) -> u8 {
+        CLEVO_EC_CMD_LEGACY_FLEXI_READ
+    }
+    fn args(&self) -> Result<EcMethodArgs> {
+        Ok(EcMethodArgs::Scalar(0))
+    }
+    fn deserialize_output(output: &[u8]) -> Result<Self::Output> {
+        let (val, _) = u32::read_from_prefix(output).map_err(|_| ENODATA)?;
+        Ok(val)
+    }
+}
+
+impl EcQuery for LegacyFlexiWriteThresholds {
+    type Output = u32;
+    fn cmd(&self) -> u8 {
+        CLEVO_EC_CMD_LEGACY_FLEXI_WRITE
+    }
+    fn args(&self) -> Result<EcMethodArgs> {
+        Ok(EcMethodArgs::Scalar(
+            (0x06 << 24) | (u32::from(self.end) << 8) | u32::from(self.start),
+        ))
+    }
+    fn deserialize_output(output: &[u8]) -> Result<Self::Output> {
+        let (val, _) = u32::read_from_prefix(output).map_err(|_| ENODATA)?;
+        Ok(val)
+    }
+}
+
+impl EcQuery for LegacyFlexiWriteStatus {
+    type Output = ();
+    fn cmd(&self) -> u8 {
+        CLEVO_EC_CMD_LEGACY_FLEXI_WRITE
+    }
+    fn args(&self) -> Result<EcMethodArgs> {
+        Ok(EcMethodArgs::Scalar(
+            (0x05 << 24) | u32::from(self.status & 0x01),
+        ))
+    }
+    fn deserialize_output(_output: &[u8]) -> Result<Self::Output> {
+        Ok(())
     }
 }
