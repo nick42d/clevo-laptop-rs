@@ -1,0 +1,163 @@
+[repo]
+upstream_remote = "torvalds"
+upstream_base = "4843f6873f7c"
+base_branch = "linux-base"
+infra_branch = "main"
+github_remote = "clevo"
+build_dir = "../build-dev"
+llvm = true
+
+[[features]]
+id = "driver"
+title = "Clevo Laptop Driver Stack"
+description = "Stacked Rust kernel abstractions and clevo-laptop driver series."
+
+[[series]]
+id = "led-v27"
+feature = "driver"
+kind = "lkml"
+branch = "lkml/led-v27"
+
+[[series]]
+id = "00a-rust-wmi"
+feature = "driver"
+kind = "own"
+branch = "clevo/00a-rust-wmi"
+
+[[series]]
+id = "00b-rust-dmi"
+feature = "driver"
+kind = "own"
+branch = "clevo/00b-rust-dmi"
+
+[[series]]
+id = "00c-clevo-mvp"
+feature = "driver"
+kind = "own"
+branch = "clevo/00c-clevo-mvp"
+
+[[series]]
+id = "01-kb-brightness"
+feature = "driver"
+kind = "own"
+branch = "clevo/01-kb-brightness"
+
+[[series]]
+id = "02-rust-wmi-events"
+feature = "driver"
+kind = "own"
+branch = "clevo/02-rust-wmi-events"
+
+[[series]]
+id = "03-rust-input"
+feature = "driver"
+kind = "own"
+branch = "clevo/03-rust-input"
+
+[[series]]
+id = "04-clevo-wmi-hotkeys"
+feature = "driver"
+kind = "own"
+branch = "clevo/04-clevo-wmi-hotkeys"
+
+[[series]]
+id = "05-rust-wmi-pm"
+feature = "driver"
+kind = "own"
+branch = "clevo/05-rust-wmi-pm"
+
+[[series]]
+id = "06-clevo-wmi-resume"
+feature = "driver"
+kind = "own"
+branch = "clevo/06-clevo-wmi-resume"
+
+[[series]]
+id = "07-rust-acpi"
+feature = "driver"
+kind = "own"
+branch = "clevo/07-rust-acpi"
+
+[[series]]
+id = "08-clevo-acpi"
+feature = "driver"
+kind = "own"
+branch = "clevo/08-clevo-acpi"
+
+[[series]]
+id = "09-rust-pm"
+feature = "driver"
+kind = "own"
+branch = "clevo/09-rust-pm"
+
+[[series]]
+id = "10-rust-wmi-shared-pm"
+feature = "driver"
+kind = "own"
+branch = "clevo/10-rust-wmi-shared-pm"
+
+[[series]]
+id = "11-rust-platform-pm"
+feature = "driver"
+kind = "own"
+branch = "clevo/11-rust-platform-pm"
+
+[[series]]
+id = "12-clevo-acpi-resume"
+feature = "driver"
+kind = "own"
+branch = "clevo/12-clevo-acpi-resume"
+
+[[series]]
+id = "13-rust-power-supply"
+feature = "driver"
+kind = "own"
+branch = "clevo/13-rust-power-supply"
+
+[[series]]
+id = "14-rust-acpi-battery-hook"
+feature = "driver"
+kind = "own"
+branch = "clevo/14-rust-acpi-battery-hook"
+
+[[series]]
+id = "15-clevo-battery-thresholds"
+feature = "driver"
+kind = "own"
+branch = "clevo/15-clevo-battery-thresholds"
+
+[[series]]
+id = "16-rust-led-hw-changed"
+feature = "driver"
+kind = "own"
+branch = "clevo/16-rust-led-hw-changed"
+
+[[series]]
+id = "17-clevo-kb-hw-changed"
+feature = "driver"
+kind = "own"
+branch = "clevo/17-clevo-kb-hw-changed"
+
+[[series]]
+id = "18-rust-hwmon"
+feature = "driver"
+kind = "own"
+branch = "clevo/18-rust-hwmon"
+
+[[series]]
+id = "19-clevo-hwmon"
+feature = "driver"
+kind = "own"
+branch = "clevo/19-clevo-hwmon"
+
+[[series]]
+id = "20-rust-platform-profile"
+feature = "driver"
+kind = "own"
+branch = "clevo/20-rust-platform-profile"
+
+[[series]]
+id = "21-clevo-platform-profile"
+feature = "driver"
+kind = "own"
+branch = "clevo/21-clevo-platform-profile"

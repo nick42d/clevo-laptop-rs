@@ -1,0 +1,48 @@
+name: Clevo Rust Driver Stacked PR CI
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+
+jobs:
+  verify-pr:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout infra (main)
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          path: infra
+
+      - name: Checkout PR kernel tree
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          path: linux
+
+      - name: Install kernel, LLVM, Rust & QEMU dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential bc bison flex libssl-dev libelf-dev dwarves \
+            clang llvm lld acpica-tools qemu-system-x86 cpio zstd curl git python3
+
+      - name: Install Rust stable (for lkml-helper) and 1.85.0 (for Linux kernel)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rust-src,rustfmt
+
+      - name: Install bindgen-cli & lkml-helper
+        run: |
+          cargo install --locked bindgen-cli
+          git clone --depth 1 https://github.com/nick42d/lkml-helper.git /tmp/lkml-helper
+          cargo install --path /tmp/lkml-helper
+          rustup toolchain install 1.85.0 --component rust-src,rustfmt
+
+      - name: Run lkml-helper ci over PR commits
+        working-directory: linux
+        run: |
+          rustup override set 1.85.0
+          lkml-helper ci --infra-dir ../infra --range "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}" --all
