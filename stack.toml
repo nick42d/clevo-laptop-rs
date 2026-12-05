@@ -62,12 +62,14 @@ id = "led-v27"
 feature = "mvp"
 kind = "lkml"
 branch = "lkml/led-v27"
+pr = 1
 
 [[series]]
 id = "00a-rust-wmi"
 feature = "mvp"
 kind = "own"
 branch = "clevo/00a-rust-wmi"
+pr = 2
 
 [series.b4]
 branch = "b4/rust-wmi"
@@ -78,6 +80,7 @@ id = "00b-rust-dmi"
 feature = "mvp"
 kind = "own"
 branch = "clevo/00b-rust-dmi"
+pr = 3
 
 [series.b4]
 branch = "b4/rust-dmi"
@@ -88,6 +91,7 @@ id = "00c-clevo-mvp"
 feature = "mvp"
 kind = "own"
 branch = "clevo/00c-clevo-mvp"
+pr = 4
 
 [series.b4]
 branch = "b4/clevo-laptop"
