@@ -89,6 +89,14 @@ feature = "mvp"
 kind = "own"
 branch = "clevo/00b-rust-dmi"
 pr = 3
+from_lkml = true
+
+[series.lkml]
+msgid = "20261128-rust-dmi-v3-1-3905388166a4@gmail.com"
+version = 1
+
+[series.lkml.versions]
+1 = "20261128-rust-dmi-v3-1-3905388166a4@gmail.com"
 
 [series.b4]
 branch = "b4/rust-dmi"
