@@ -29,15 +29,17 @@ jobs:
             build-essential bc bison flex libssl-dev libelf-dev dwarves \
             clang llvm lld acpica-tools qemu-system-x86 cpio zstd curl git python3
 
-      - name: Install Rust 1.85.0 + rust-src + rustfmt
+      - name: Install Rust 1.85.0 (for Linux) and nightly (for cargo -Zscript CI runner)
         uses: dtolnay/rust-toolchain@1.85.0
         with:
           components: rust-src,rustfmt
 
-      - name: Install bindgen-cli
-        run: cargo install --locked bindgen-cli
-
-      - name: Compile and run CI script over PR commits
+      - name: Install bindgen-cli & nightly toolchain
         run: |
-          rustc -O infra/scripts/ci.rs -o /tmp/clevo-ci
-          /tmp/clevo-ci --repo linux --infra infra --range "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}"
+          cargo install --locked bindgen-cli
+          rustup toolchain install nightly --profile minimal
+
+      - name: Run CI script over PR commits
+        run: |
+          chmod +x infra/scripts/ci.rs
+          ./infra/scripts/ci.rs --repo linux --infra infra --range "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}"

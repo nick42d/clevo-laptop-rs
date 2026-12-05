@@ -1,3 +1,4 @@
+#!/usr/bin/env -S cargo +nightly -Zscript
 // SPDX-License-Identifier: GPL-2.0
 //! Standalone, zero-dependency CI + QEMU micro-VM runner for clevo-laptop-rs.
 //! Used identically by GitHub Actions (`.github/workflows/ci.yml`) and `lkml-helper ci`.
