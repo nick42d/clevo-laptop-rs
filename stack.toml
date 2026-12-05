@@ -63,6 +63,14 @@ feature = "mvp"
 kind = "lkml"
 branch = "lkml/led-v27"
 pr = 1
+from_lkml = true
+
+[series.lkml]
+msgid = "20261203-rust_leds-v29-0-dc8a8ccb96d7@posteo.de"
+version = 1
+
+[series.lkml.versions]
+1 = "20261203-rust_leds-v29-0-dc8a8ccb96d7@posteo.de"
 
 [[series]]
 id = "00a-rust-wmi"
