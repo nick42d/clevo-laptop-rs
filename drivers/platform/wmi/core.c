@@ -374,8 +374,9 @@ EXPORT_SYMBOL_GPL(wmidev_evaluate_method);
  *
  * Invoke a WMI method that returns values, the caller must free the resulting
  * data inside @out using kfree(). Said data is guaranteed to be aligned on a
- * 8-byte boundary. Use wmidev_invoke_procedure() for WMI methods that
- * return no values.
+ * 8-byte boundary. If the method returns no data (@out->length == 0), @out->data
+ * is set to ZERO_SIZE_PTR rather than NULL. Use wmidev_invoke_procedure() for
+ * WMI methods that return no values.
  *
  * Return: 0 on success or negative error code on failure.
  */
@@ -572,6 +573,8 @@ EXPORT_SYMBOL_GPL(wmidev_block_query);
  *
  * Query a WMI data block, the caller must free the resulting data inside @out
  * using kfree(). Said data is guaranteed to be aligned on a 8-byte boundary.
+ * If the block contains no data (@out->length == 0), @out->data is set to
+ * ZERO_SIZE_PTR rather than NULL.
  *
  * Return: 0 on success or a negative error code on failure.
  */
