@@ -29,20 +29,15 @@ jobs:
             build-essential bc bison flex libssl-dev libelf-dev dwarves \
             clang llvm lld acpica-tools qemu-system-x86 cpio zstd curl git python3
 
-      - name: Install Rust stable (for lkml-helper) and 1.85.0 (for Linux kernel)
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust 1.85.0 + rust-src + rustfmt
+        uses: dtolnay/rust-toolchain@1.85.0
         with:
           components: rust-src,rustfmt
 
-      - name: Install bindgen-cli & lkml-helper
-        run: |
-          cargo install --locked bindgen-cli
-          git clone --depth 1 https://github.com/nick42d/lkml-helper.git /tmp/lkml-helper
-          cargo install --path /tmp/lkml-helper
-          rustup toolchain install 1.85.0 --component rust-src,rustfmt
+      - name: Install bindgen-cli
+        run: cargo install --locked bindgen-cli
 
-      - name: Run lkml-helper ci over PR commits
-        working-directory: linux
+      - name: Compile and run CI script over PR commits
         run: |
-          rustup override set 1.85.0
-          lkml-helper ci --infra-dir ../infra --range "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}" --all
+          rustc -O infra/scripts/ci.rs -o /tmp/clevo-ci
+          /tmp/clevo-ci --repo linux --infra infra --range "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}"
