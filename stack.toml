@@ -8,177 +8,234 @@ build_dir = "../build-dev"
 llvm = true
 
 [[features]]
-id = "driver"
-title = "Clevo Laptop Driver Stack"
-description = "Stacked Rust kernel abstractions and clevo-laptop driver series."
+id = "mvp"
+title = "MVP: White Keyboard Backlight"
+description = "Core LED, WMI, and DMI Rust abstractions plus the initial 5-step white keyboard backlight driver."
+
+[[features]]
+id = "kb-brightness"
+title = "Preserve Initial Keyboard Backlight Brightness"
+description = "Preserve firmware keyboard backlight brightness across driver probe."
+
+[[features]]
+id = "wmi-hotkeys"
+title = "WMI Hotkey Input Events"
+description = "WMI event notifications, Rust input/sparse-keymap abstractions, and hotkey event emission."
+
+[[features]]
+id = "wmi-pm"
+title = "WMI Suspend & Resume"
+description = "WMI suspend/resume callbacks and restoring EC events and backlight on resume."
+
+[[features]]
+id = "acpi-ec"
+title = "ACPI CLV0001 EC Backend & Events"
+description = "Rust ACPI device/DSM/notify abstractions and CLV0001 EC backend."
+
+[[features]]
+id = "acpi-pm"
+title = "Shared Power Management & ACPI Resume"
+description = "Shared Rust PM ops across WMI and platform drivers, plus ACPI EC resume restoration."
+
+[[features]]
+id = "battery-thresholds"
+title = "Battery Charge Thresholds"
+description = "Rust power_supply extension and ACPI battery hook abstractions for charge thresholds."
+
+[[features]]
+id = "kb-hw-sync"
+title = "Firmware Keyboard Backlight Sync"
+description = "LED hardware brightness change notifications to sync firmware backlight changes."
+
+[[features]]
+id = "hwmon"
+title = "Fan & Temperature Telemetry + Manual PWM (hwmon)"
+description = "Rust hwmon abstraction, fan/temp telemetry, and manual fan PWM control."
+
+[[features]]
+id = "platform-profile"
+title = "Performance Platform Profiles"
+description = "Rust platform_profile abstraction and Clevo performance profile support."
 
 [[series]]
 id = "led-v27"
-feature = "driver"
+feature = "mvp"
 kind = "lkml"
 branch = "lkml/led-v27"
 
 [[series]]
 id = "00a-rust-wmi"
-feature = "driver"
+feature = "mvp"
 kind = "own"
 branch = "clevo/00a-rust-wmi"
 
+[series.b4]
+branch = "b4/rust-wmi"
+sent_version = 2
+
 [[series]]
 id = "00b-rust-dmi"
-feature = "driver"
+feature = "mvp"
 kind = "own"
 branch = "clevo/00b-rust-dmi"
 
+[series.b4]
+branch = "b4/rust-dmi"
+sent_version = 1
+
 [[series]]
 id = "00c-clevo-mvp"
-feature = "driver"
+feature = "mvp"
 kind = "own"
 branch = "clevo/00c-clevo-mvp"
 
+[series.b4]
+branch = "b4/clevo-laptop"
+sent_version = 1
+
 [[series]]
 id = "01-kb-brightness"
-feature = "driver"
+feature = "kb-brightness"
 kind = "own"
 branch = "clevo/01-kb-brightness"
 wip = true
 
 [[series]]
 id = "02-rust-wmi-events"
-feature = "driver"
+feature = "wmi-hotkeys"
 kind = "own"
 branch = "clevo/02-rust-wmi-events"
 wip = true
 
 [[series]]
 id = "03-rust-input"
-feature = "driver"
+feature = "wmi-hotkeys"
 kind = "own"
 branch = "clevo/03-rust-input"
 wip = true
 
 [[series]]
 id = "04-clevo-wmi-hotkeys"
-feature = "driver"
+feature = "wmi-hotkeys"
 kind = "own"
 branch = "clevo/04-clevo-wmi-hotkeys"
 wip = true
 
 [[series]]
 id = "05-rust-wmi-pm"
-feature = "driver"
+feature = "wmi-pm"
 kind = "own"
 branch = "clevo/05-rust-wmi-pm"
 wip = true
 
 [[series]]
 id = "06-clevo-wmi-resume"
-feature = "driver"
+feature = "wmi-pm"
 kind = "own"
 branch = "clevo/06-clevo-wmi-resume"
 wip = true
 
 [[series]]
 id = "07-rust-acpi"
-feature = "driver"
+feature = "acpi-ec"
 kind = "own"
 branch = "clevo/07-rust-acpi"
 wip = true
 
 [[series]]
 id = "08-clevo-acpi"
-feature = "driver"
+feature = "acpi-ec"
 kind = "own"
 branch = "clevo/08-clevo-acpi"
 wip = true
 
 [[series]]
 id = "09-rust-pm"
-feature = "driver"
+feature = "acpi-pm"
 kind = "own"
 branch = "clevo/09-rust-pm"
 wip = true
 
 [[series]]
 id = "10-rust-wmi-shared-pm"
-feature = "driver"
+feature = "acpi-pm"
 kind = "own"
 branch = "clevo/10-rust-wmi-shared-pm"
 wip = true
 
 [[series]]
 id = "11-rust-platform-pm"
-feature = "driver"
+feature = "acpi-pm"
 kind = "own"
 branch = "clevo/11-rust-platform-pm"
 wip = true
 
 [[series]]
 id = "12-clevo-acpi-resume"
-feature = "driver"
+feature = "acpi-pm"
 kind = "own"
 branch = "clevo/12-clevo-acpi-resume"
 wip = true
 
 [[series]]
 id = "13-rust-power-supply"
-feature = "driver"
+feature = "battery-thresholds"
 kind = "own"
 branch = "clevo/13-rust-power-supply"
 wip = true
 
 [[series]]
 id = "14-rust-acpi-battery-hook"
-feature = "driver"
+feature = "battery-thresholds"
 kind = "own"
 branch = "clevo/14-rust-acpi-battery-hook"
 wip = true
 
 [[series]]
 id = "15-clevo-battery-thresholds"
-feature = "driver"
+feature = "battery-thresholds"
 kind = "own"
 branch = "clevo/15-clevo-battery-thresholds"
 wip = true
 
 [[series]]
 id = "16-rust-led-hw-changed"
-feature = "driver"
+feature = "kb-hw-sync"
 kind = "own"
 branch = "clevo/16-rust-led-hw-changed"
 wip = true
 
 [[series]]
 id = "17-clevo-kb-hw-changed"
-feature = "driver"
+feature = "kb-hw-sync"
 kind = "own"
 branch = "clevo/17-clevo-kb-hw-changed"
 wip = true
 
 [[series]]
 id = "18-rust-hwmon"
-feature = "driver"
+feature = "hwmon"
 kind = "own"
 branch = "clevo/18-rust-hwmon"
 wip = true
 
 [[series]]
 id = "19-clevo-hwmon"
-feature = "driver"
+feature = "hwmon"
 kind = "own"
 branch = "clevo/19-clevo-hwmon"
 wip = true
 
 [[series]]
 id = "20-rust-platform-profile"
-feature = "driver"
+feature = "platform-profile"
 kind = "own"
 branch = "clevo/20-rust-platform-profile"
 wip = true
 
 [[series]]
 id = "21-clevo-platform-profile"
-feature = "driver"
+feature = "platform-profile"
 kind = "own"
 branch = "clevo/21-clevo-platform-profile"
 wip = true
