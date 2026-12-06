@@ -67,10 +67,10 @@ from_lkml = true
 
 [series.lkml]
 msgid = "20261203-rust_leds-v29-0-dc8a8ccb96d7@posteo.de"
-version = 1
+version = 29
 
 [series.lkml.versions]
-1 = "20261203-rust_leds-v29-0-dc8a8ccb96d7@posteo.de"
+29 = "20261203-rust_leds-v29-0-dc8a8ccb96d7@posteo.de"
 
 [[series]]
 id = "rust-wmi"
@@ -93,10 +93,11 @@ from_lkml = true
 
 [series.lkml]
 msgid = "20261128-rust-dmi-v3-1-3905388166a4@gmail.com"
-version = 1
+version = 3
 
 [series.lkml.versions]
-1 = "20261128-rust-dmi-v3-1-3905388166a4@gmail.com"
+1 = "20261122-rust-dmi-v1-1-4ace9449f872@gmail.com"
+3 = "20261128-rust-dmi-v3-1-3905388166a4@gmail.com"
 
 [series.b4]
 branch = "b4/rust-dmi"
