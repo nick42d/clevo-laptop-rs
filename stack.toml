@@ -77,7 +77,7 @@ id = "rust-wmi"
 feature = "mvp"
 kind = "own"
 branch = "clevo/rust-wmi"
-pr = 6
+pr = 10
 
 [series.b4]
 branch = "b4/rust-wmi"
@@ -88,7 +88,7 @@ id = "rust-dmi"
 feature = "mvp"
 kind = "own"
 branch = "clevo/rust-dmi"
-pr = 7
+pr = 11
 from_lkml = true
 
 [series.lkml]
@@ -107,7 +107,7 @@ id = "clevo-mvp"
 feature = "mvp"
 kind = "own"
 branch = "clevo/clevo-mvp"
-pr = 8
+pr = 12
 
 [series.b4]
 branch = "b4/clevo-laptop"
