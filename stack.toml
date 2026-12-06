@@ -58,11 +58,10 @@ title = "Performance Platform Profiles"
 description = "Rust platform_profile abstraction and Clevo performance profile support."
 
 [[series]]
-id = "led-v27"
+id = "rust-led"
 feature = "mvp"
 kind = "lkml"
-branch = "lkml/led-v27"
-pr = 1
+branch = "lkml/rust-led"
 from_lkml = true
 
 [series.lkml]
