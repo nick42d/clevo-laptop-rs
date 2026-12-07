@@ -1,6 +1,6 @@
 [repo]
 upstream_remote = "torvalds"
-upstream_base = "4843f6873f7c"
+upstream_base = "v7.4-rc6"
 base_branch = "linux-base"
 infra_branch = "main"
 github_remote = "clevo"
