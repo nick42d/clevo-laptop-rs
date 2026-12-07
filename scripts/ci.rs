@@ -36,7 +36,7 @@ fn ensure_ci_config(repo: &Path, infra: &Path, build_dir: &Path) {
         Command::new("make").current_dir(repo).args([&format!("O={}", build_dir.display()), "LLVM=1", "defconfig"]),
         "make defconfig",
     );
-    let frag = infra.join("kconfig/clevo-ci.config");
+    let frag = infra.join("kconfig/ci.config");
     if frag.exists() {
         run_checked(
             Command::new(repo.join("scripts/kconfig/merge_config.sh"))
