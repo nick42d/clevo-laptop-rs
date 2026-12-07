@@ -5,6 +5,7 @@ base_branch = "linux-base"
 infra_branch = "main"
 github_remote = "clevo"
 build_dir = "../build-dev"
+kernel_pkg_name = "linux-clevo-dev"
 llvm = true
 
 [[features]]
