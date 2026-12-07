@@ -5,6 +5,8 @@ base_branch = "linux-base"
 infra_branch = "main"
 github_remote = "clevo"
 build_dir = "../build-dev"
+dev_kconfig = "kconfig/clevo-dev.config"
+ci_kconfig = "kconfig/clevo-ci.config"
 kernel_pkg_name = "linux-clevo-dev"
 llvm = true
 
