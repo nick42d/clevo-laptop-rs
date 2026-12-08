@@ -1,12 +1,20 @@
 name: Clevo Rust Driver Stacked PR CI
 
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened]
+  workflow_dispatch:
+    inputs:
+      base:
+        description: Base branch or ref
+        required: true
+        default: 'linux-base'
+        type: string
+      head:
+        description: Head branch or SHA to verify
+        required: true
+        type: string
 
 jobs:
-  verify-pr:
-    if: github.event.pull_request.head.repo.full_name == github.repository
+  verify:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout infra (main)
@@ -15,10 +23,10 @@ jobs:
           ref: main
           path: infra
 
-      - name: Checkout PR kernel tree
+      - name: Checkout kernel tree
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ inputs.head }}
           fetch-depth: 0
           path: linux
 
@@ -39,7 +47,10 @@ jobs:
           cargo install --locked bindgen-cli
           rustup toolchain install nightly --profile minimal
 
-      - name: Run CI script over PR commits
+      - name: Run CI script over commits
+        env:
+          CI_BASE: ${{ inputs.base }}
         run: |
+          git -C linux fetch origin "$CI_BASE"
           chmod +x infra/scripts/ci.rs
-          ./infra/scripts/ci.rs --repo linux --infra infra --range "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}"
+          ./infra/scripts/ci.rs --repo linux --infra infra --range "origin/${CI_BASE}..HEAD"
