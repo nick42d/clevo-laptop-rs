@@ -102,7 +102,7 @@ version = 3
 
 [series.b4]
 branch = "b4/rust-dmi"
-sent_version = 1
+sent_version = 3
 
 [[series]]
 id = "clevo-mvp"
