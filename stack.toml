@@ -2,7 +2,6 @@
 upstream_remote = "torvalds"
 upstream_base = "v7.4-rc6"
 base_branch = "linux-base"
-infra_branch = "main"
 github_remote = "clevo"
 build_dir = "../build-dev"
 kernel_pkg_name = "linux-clevo-dev"
@@ -12,11 +11,6 @@ llvm = true
 id = "mvp"
 title = "MVP: White Keyboard Backlight"
 description = "Core LED, WMI, and DMI Rust abstractions plus the initial 5-step white keyboard backlight driver."
-
-[[features]]
-id = "kb-brightness"
-title = "Preserve Initial Keyboard Backlight Brightness"
-description = "Preserve firmware keyboard backlight brightness across driver probe."
 
 [[features]]
 id = "wmi-hotkeys"
@@ -117,13 +111,6 @@ sent_version = 1
 
 [series.b4.versions]
 1 = "20261122-clevo-laptop-v1-0-881debf4d4b0@gmail.com"
-
-[[series]]
-id = "kb-brightness"
-feature = "kb-brightness"
-kind = "own"
-branch = "clevo/kb-brightness"
-wip = true
 
 [[series]]
 id = "rust-wmi-events"
