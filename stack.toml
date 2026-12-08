@@ -82,7 +82,7 @@ pr = 10
 
 [series.b4]
 branch = "b4/rust-wmi"
-sent_version = 2
+sent_version = 3
 
 [[series]]
 id = "rust-dmi"
