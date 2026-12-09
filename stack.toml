@@ -107,10 +107,11 @@ pr = 12
 
 [series.b4]
 branch = "b4/clevo-laptop"
-sent_version = 1
+sent_version = 2
 
 [series.b4.versions]
 1 = "20261122-clevo-laptop-v1-0-881debf4d4b0@gmail.com"
+2 = "20261209-clevo-laptop-v2-0-dfb810482782@gmail.com"
 
 [[series]]
 id = "rust-wmi-events"
