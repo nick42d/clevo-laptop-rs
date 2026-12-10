@@ -163,13 +163,6 @@ branch = "clevo/clevo-acpi"
 wip = true
 
 [[series]]
-id = "rust-pm"
-feature = "acpi-pm"
-kind = "own"
-branch = "clevo/rust-pm"
-wip = true
-
-[[series]]
 id = "clevo-acpi-resume"
 feature = "acpi-pm"
 kind = "own"
