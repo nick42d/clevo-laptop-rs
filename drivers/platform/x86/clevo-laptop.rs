@@ -10,7 +10,10 @@
 //! Inspired by TUXEDO Computers' drivers.
 
 use kernel::{
-    device,
+    device::{
+        self,
+        pm, //
+    },
     dmi,
     led::{
         self,
@@ -18,6 +21,13 @@ use kernel::{
         Normal, //
     },
     prelude::*,
+    sync::{
+        atomic::{
+            Atomic,
+            Relaxed, //
+        },
+        Arc, //
+    },
     time::{
         delay::fsleep,
         Delta, //
@@ -89,9 +99,29 @@ impl kernel::InPlaceModule for ClevoLaptopModule {
     }
 }
 
+struct ClevoEc<'bound> {
+    backend: EcInterface<'bound>,
+    brightness: Atomic<i8>,
+}
+
+impl ClevoEc<'_> {
+    fn restore(&self) {
+        let dev = self.backend.as_dev();
+        let raw = self.brightness.load(Relaxed);
+        let brightness = u8::try_from(raw)
+            .ok()
+            .and_then(|v| Brightness::<5>::new(v).ok())
+            .unwrap_or(Brightness::OFF);
+        if let Err(e) = self.backend.query(SetWhiteBrightness(brightness)) {
+            dev_warn!(dev, "Error {e:?} restoring keyboard brightness on resume.\n");
+        }
+    }
+}
+
 /// RAII guard for Clevo WMI driver holding all subsystem devices e.g LED device.
 #[pin_data]
 struct WmiDriver<'a> {
+    ec: Arc<ClevoEc<'a>>,
     _led: LedRegistration<'a>,
 }
 
@@ -100,6 +130,11 @@ kernel::wmi_device_table!(WMI_TABLE, [wmi::DeviceId::new(CLEVO_WMI_METHOD_GUID)]
 impl wmi::Driver for WmiDriver<'_> {
     type Data<'bound> = WmiDriver<'bound>;
     const ID_TABLE: wmi::IdTable = &WMI_TABLE;
+    const DEV_PM_OPS: Option<pm::AdapterOpsRef<'static, wmi::Adapter<Self>>> = Some(
+        pm::SleepAdapter::<wmi::Adapter<Self>, wmi::Device<device::BoundInternal>, Self>::OPS
+            .pm_ops(),
+    );
+
     fn probe<'bound>(
         dev: &'bound wmi::Device<device::Core<'_>>,
     ) -> impl PinInit<Self::Data<'bound>, Error> + 'bound {
@@ -125,6 +160,15 @@ impl wmi::Driver for WmiDriver<'_> {
                 Brightness::OFF
             });
 
+            let ec = Arc::new(
+                ClevoEc {
+                    backend,
+                    brightness: Atomic::new(initial_brightness.raw() as i8),
+                },
+                GFP_KERNEL,
+            )?;
+            let led_ec = ec.clone();
+
             let led_dev = KBox::pin_init(
                 led::DeviceBuilder::new()
                     .name(c"white:kbd_backlight")
@@ -132,15 +176,27 @@ impl wmi::Driver for WmiDriver<'_> {
                     .initial_brightness(initial_brightness.raw().into())
                     .build(
                         dev.as_ref(),
-                        try_pin_init!(FixedColorLedOperations { backend }),
+                        try_pin_init!(FixedColorLedOperations { ec: led_ec }),
                     ),
                 GFP_KERNEL,
             )?;
 
             Ok(try_pin_init!(WmiDriver {
+                ec,
                 _led: LedRegistration::White5Step { _dev: led_dev },
             }))
         })
+    }
+}
+
+#[vtable]
+impl pm::SleepOps<wmi::Adapter<Self>, wmi::Device<device::BoundInternal>> for WmiDriver<'_> {
+    fn resume<'bound>(
+        _dev: &'bound wmi::Device<device::Bound>,
+        data: Pin<&<Self as wmi::Driver>::Data<'bound>>,
+    ) -> Result {
+        data.ec.restore();
+        Ok(())
     }
 }
 
@@ -155,7 +211,7 @@ enum LedRegistration<'a> {
 /// `MAX_BRIGHTNESS`.
 #[pin_data]
 struct FixedColorLedOperations<'a, const MAX_BRIGHTNESS: u8> {
-    backend: EcInterface<'a>,
+    ec: Arc<ClevoEc<'a>>,
 }
 #[vtable]
 impl<'a, const MAX_BRIGHTNESS: u8> LedOps for FixedColorLedOperations<'a, MAX_BRIGHTNESS> {
@@ -165,7 +221,13 @@ impl<'a, const MAX_BRIGHTNESS: u8> LedOps for FixedColorLedOperations<'a, MAX_BR
 
     fn brightness_set<'bound>(self: &led::Device<'bound, Self>, brightness: u32) -> Result<()> {
         let clamped = Brightness::<MAX_BRIGHTNESS>::from_u32_clamped(brightness);
-        self.backend.query(SetWhiteBrightness(clamped))
+        self.ec.backend.query(SetWhiteBrightness(clamped))?;
+        if MAX_BRIGHTNESS == 5 {
+            if let Ok(b) = i8::try_from(clamped.raw()) {
+                self.ec.brightness.store(b, Relaxed);
+            }
+        }
+        Ok(())
     }
 }
 
