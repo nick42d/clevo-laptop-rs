@@ -6,7 +6,10 @@
 
 use crate::{
     bindings,
-    device,
+    device::{
+        self,
+        pm, //
+    },
     device_id::RawDeviceId,
     driver,
     error,
@@ -64,11 +67,13 @@ pub type Registration<T> = driver::Registration<Adapter<T>>;
 ///     }
 /// }
 /// ```
-pub trait Driver {
+pub trait Driver: Sized {
     /// The type of the driver's bus device private data.
     type Data<'bound>: Send + 'bound;
     /// The table of WMI device IDs supported by the driver.
     const ID_TABLE: IdTable;
+    /// Provides driver's PM callbacks, if any.
+    const DEV_PM_OPS: Option<pm::AdapterOpsRef<'static, Adapter<Self>>> = None;
     /// The `probe` callback is called when the WMI driver is bound to a matching WMI device.
     /// Allocating driver-specific data structures and initializing interfaces to other kernel
     /// subsystems should normally be done in this function.
@@ -118,6 +123,12 @@ unsafe impl<T: Driver> driver::RegistrationOps for Adapter<T> {
             // `PROBE_PREFER_ASYNCHRONOUS`. This is the recommended probe type
             // by the subsystem (see `Documentation/wmi/driver-development-guide.rst`).
             (*reg.get()).driver.probe_type = bindings::probe_type_PROBE_PREFER_ASYNCHRONOUS;
+
+            #[cfg(CONFIG_PM)]
+            let pm_ops = T::DEV_PM_OPS.map_or(core::ptr::null(), |ops| ops.as_raw());
+            #[cfg(not(CONFIG_PM))]
+            let pm_ops = core::ptr::null();
+            (*reg.get()).driver.pm = pm_ops;
         }
 
         // SAFETY: `reg` is a valid `wmi_driver`.
@@ -360,6 +371,12 @@ impl<Ctx: device::DeviceContext> AsRef<device::Device<Ctx>> for Device<Ctx> {
     }
 }
 
+// SAFETY: `wmi::Device` is a `#[repr(transparent)]` wrapper around `struct wmi_device`, and
+// `OFFSET` points to its embedded `struct device` field.
+unsafe impl<Ctx: device::DeviceContext> device::AsBusDevice<Ctx> for Device<Ctx> {
+    const OFFSET: usize = core::mem::offset_of!(bindings::wmi_device, dev);
+}
+
 /// An owned, 8-byte aligned output buffer.
 ///
 /// # Invariants
@@ -384,4 +401,38 @@ impl Drop for Buffer {
         // freeable with `kfree()`.
         unsafe { bindings::kfree(self.0.data) };
     }
+}
+
+/// Typed [`pm::DeviceOps`] for a WMI driver `T`.
+pub type PmOps<T> = pm::DeviceOps<Adapter<T>, Device<device::Bound>>;
+
+/// Creates a WMI driver's runtime PM callbacks for `T`.
+///
+/// This constructor is available only when `T` is a WMI driver and
+/// its runtime PM callbacks accept a bound WMI device.
+#[inline]
+pub const fn pm_ops<T>() -> PmOps<T>
+where
+    T: Driver
+        + pm::runtime::Ops<Adapter = Adapter<T>, DeviceType = crate::wmi::Device<device::Bound>>,
+{
+    // SAFETY: `Adapter<T>` is the WMI bus adapter for `T`, and the
+    // bound above forces PM callbacks to receive a bound WMI device.
+    unsafe { pm::DeviceOps::new_runtime_unchecked::<T>(pm::runtime::Context::<T>::PM_OPS) }
+}
+
+/// Creates a WMI driver's system sleep PM callbacks for `T`.
+///
+/// This constructor is available only when `T` is a WMI driver and
+/// its sleep callbacks accept a bound WMI device.
+#[inline]
+pub const fn sleep_pm_ops<T>() -> PmOps<T>
+where
+    T: Driver
+        + pm::sleep::Ops<Adapter = Adapter<T>, DeviceType = crate::wmi::Device<device::Bound>>,
+    for<'a> T::Data<'a>: Sync,
+{
+    // SAFETY: `Adapter<T>` is the WMI bus adapter for `T`, and the
+    // bound above forces sleep callbacks to receive a bound WMI device.
+    unsafe { pm::DeviceOps::new_unchecked(pm::sleep::as_c::<T>()) }
 }
