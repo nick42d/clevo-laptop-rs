@@ -177,13 +177,6 @@ branch = "clevo/rust-wmi-shared-pm"
 wip = true
 
 [[series]]
-id = "rust-platform-pm"
-feature = "acpi-pm"
-kind = "own"
-branch = "clevo/rust-platform-pm"
-wip = true
-
-[[series]]
 id = "clevo-acpi-resume"
 feature = "acpi-pm"
 kind = "own"
