@@ -4,12 +4,15 @@
 //!
 //! C header: [`include/linux/pm_runtime.h`](srctree/include/linux/pm_runtime.h)
 
+#[cfg(CONFIG_PM_SLEEP)]
+use crate::error::from_result;
 use crate::{
     bindings,
     bits::bit_u32,
     device::{
         Device,
         Bound,
+        BoundInternal,
         Core,
         AsBusDevice, //
     },
@@ -33,6 +36,7 @@ use core::{
     cell::UnsafeCell,
     marker::PhantomData,
     mem::ManuallyDrop,
+    ops::Deref,
     ptr::NonNull, //
 };
 
@@ -1183,5 +1187,137 @@ impl<'a, T: PMOps> PinnedDrop for Registration<'a, T> {
         unsafe {
             (*(*self.inner.dev.as_raw()).p).rust.pm_registration_data = core::ptr::null_mut();
         }
+    }
+}
+
+/// System sleep callbacks (`suspend`, `resume`, `freeze`, `thaw`, `poweroff`, `restore`)
+/// implemented by a driver.
+#[vtable]
+pub trait SleepOps<L, D>: Sized
+where
+    L: driver::DriverLayout,
+    D: AsBusDevice<BoundInternal> + Deref,
+    for<'a> L::DriverData<'a>: Sync,
+{
+    /// Called when the system is preparing to enter a sleep state.
+    fn suspend<'bound>(_dev: &'bound D::Target, _data: Pin<&L::DriverData<'bound>>) -> Result {
+        build_error!(VTABLE_DEFAULT_ERROR)
+    }
+
+    /// Called when the system is resuming from a sleep state.
+    fn resume<'bound>(_dev: &'bound D::Target, _data: Pin<&L::DriverData<'bound>>) -> Result {
+        build_error!(VTABLE_DEFAULT_ERROR)
+    }
+}
+
+/// System sleep [`bindings::dev_pm_ops`] table typed by bus adapter `L` and bus device `D`.
+pub struct SleepTable<L, D> {
+    raw: bindings::dev_pm_ops,
+    _phantom: PhantomData<fn(&L, &D)>,
+}
+
+// SAFETY: `SleepTable` wraps an immutable `dev_pm_ops` table of C function pointers and never
+// mutates or aliases Rust-owned state, so sharing references across threads is safe.
+unsafe impl<L, D> Sync for SleepTable<L, D> {}
+
+impl<L, D> SleepTable<L, D> {
+    /// Returns a typed [`AdapterOpsRef`] that can be installed in a bus driver's `DEV_PM_OPS`.
+    #[inline]
+    pub const fn pm_ops(&'static self) -> AdapterOpsRef<'static, L> {
+        AdapterOpsRef {
+            ops: &self.raw,
+            _p: PhantomData,
+        }
+    }
+}
+
+/// Adapter building a [`SleepTable`] from a [`SleepOps`] implementation.
+pub struct SleepAdapter<L, D, T>(PhantomData<fn(&L, &D, &T)>);
+
+impl<L, D, T> SleepAdapter<L, D, T>
+where
+    L: driver::DriverLayout,
+    D: AsBusDevice<BoundInternal> + Deref,
+    T: SleepOps<L, D>,
+    for<'a> L::DriverData<'a>: Sync,
+{
+    /// Generated [`SleepTable`] matching `T::HAS_SUSPEND` and `T::HAS_RESUME`.
+    pub const OPS: SleepTable<L, D> = Self::from_flags(T::HAS_SUSPEND, T::HAS_RESUME);
+
+    /// Builds a [`SleepTable`] with explicit `suspend` and `resume` enablement flags.
+    pub const fn from_flags(_has_suspend: bool, _has_resume: bool) -> SleepTable<L, D> {
+        #[cfg(CONFIG_PM_SLEEP)]
+        let raw = {
+            let suspend = if _has_suspend {
+                Some(Self::suspend_callback as unsafe extern "C" fn(*mut bindings::device) -> c_int)
+            } else {
+                None
+            };
+            let resume = if _has_resume {
+                Some(Self::resume_callback as unsafe extern "C" fn(*mut bindings::device) -> c_int)
+            } else {
+                None
+            };
+            bindings::dev_pm_ops {
+                suspend,
+                resume,
+                freeze: suspend,
+                thaw: resume,
+                poweroff: suspend,
+                restore: resume,
+                ..PMOPS_NONE
+            }
+        };
+        #[cfg(not(CONFIG_PM_SLEEP))]
+        let raw = PMOPS_NONE;
+
+        SleepTable {
+            raw,
+            _phantom: PhantomData,
+        }
+    }
+
+    /// # Safety
+    ///
+    /// The caller must pass a valid generic device pointer embedded within a bound bus device
+    /// whose driver private data remains initialized and alive for the entire duration of the call,
+    /// serialized against device unbinding.
+    #[cfg(CONFIG_PM_SLEEP)]
+    unsafe fn sleep_callback(dev: *mut bindings::device, is_resume: bool) -> c_int {
+        // SAFETY: The caller guarantees that `dev` addresses the embedded generic device field of
+        // a bound bus device of layout `D` for the full duration of this callback.
+        let dev = unsafe { &*dev.cast::<Device<BoundInternal>>() };
+        // SAFETY: By `AsBusDevice`'s invariant, subtracting `D::OFFSET` yields a valid reference
+        // to the enclosing bus device that remains bound for this callback.
+        let bus_dev = unsafe { D::from_device(dev) };
+        // SAFETY: The PM core serializes sleep callbacks against unbinding, so driver private data
+        // initialized during probe remains valid and alive for this call.
+        let data = unsafe { dev.drvdata_borrow::<L::DriverData<'_>>() };
+        from_result(|| {
+            if is_resume {
+                T::resume(bus_dev, data)?;
+            } else {
+                T::suspend(bus_dev, data)?;
+            }
+            Ok(0)
+        })
+    }
+
+    /// # Safety
+    ///
+    /// Same preconditions as [`Self::sleep_callback`].
+    #[cfg(CONFIG_PM_SLEEP)]
+    unsafe extern "C" fn suspend_callback(dev: *mut bindings::device) -> c_int {
+        // SAFETY: The caller guarantees the preconditions required by `sleep_callback`.
+        unsafe { Self::sleep_callback(dev, false) }
+    }
+
+    /// # Safety
+    ///
+    /// Same preconditions as [`Self::sleep_callback`].
+    #[cfg(CONFIG_PM_SLEEP)]
+    unsafe extern "C" fn resume_callback(dev: *mut bindings::device) -> c_int {
+        // SAFETY: The caller guarantees the preconditions required by `sleep_callback`.
+        unsafe { Self::sleep_callback(dev, true) }
     }
 }
