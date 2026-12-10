@@ -114,6 +114,20 @@ sent_version = 2
 2 = "20261209-clevo-laptop-v2-0-dfb810482782@gmail.com"
 
 [[series]]
+id = "rust-runtime-pm"
+feature = "wmi-pm"
+kind = "lkml"
+branch = "lkml/rust-runtime-pm"
+from_lkml = true
+
+[series.lkml]
+msgid = "20261124113555.2480381-1-beata.michalska@arm.com"
+version = 6
+
+[series.lkml.versions]
+6 = "20261124113555.2480381-1-beata.michalska@arm.com"
+
+[[series]]
 id = "rust-wmi-events"
 feature = "wmi-hotkeys"
 kind = "own"
