@@ -619,3 +619,22 @@ where
     // bound above forces PM callbacks to receive a platform bound device.
     unsafe { pm::DeviceOps::new_runtime_unchecked::<T>(pm::runtime::Context::<T>::PM_OPS) }
 }
+
+/// Creates a platform driver's system sleep PM callbacks for `T`.
+///
+/// This constructor is available only when `T` is a platform driver and
+/// its sleep callbacks accept a bound platform device.
+#[inline]
+pub const fn sleep_pm_ops<T>() -> PmOps<T>
+where
+    T: Driver
+        + pm::sleep::Ops<
+            Adapter = Adapter<T>,
+            DeviceType = crate::platform::Device<device::Bound>,
+        >,
+    for<'a> T::Data<'a>: Sync,
+{
+    // SAFETY: `Adapter<T>` is the platform bus adapter for `T`, and the
+    // bound above forces sleep callbacks to receive a bound platform device.
+    unsafe { pm::DeviceOps::new_unchecked(pm::sleep::as_c::<T>()) }
+}

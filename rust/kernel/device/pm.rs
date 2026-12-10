@@ -11,6 +11,7 @@ use crate::{
 use core::marker::PhantomData;
 
 pub mod runtime;
+pub mod sleep;
 
 /// Default empty `dev_pm_ops` table.
 pub const PMOPS_NONE: bindings::dev_pm_ops =
@@ -89,6 +90,19 @@ impl<A, D> DeviceOps<A, D> {
         );
         // SAFETY: Same preconditions as `Self::new_unchecked`.
         unsafe { Self::new_unchecked(raw) }
+    }
+
+    /// Adds [`sleep::Ops`] callbacks to this `dev_pm_ops` table.
+    pub const fn with_sleep<T>(self) -> Self
+    where
+        A: crate::driver::DriverLayout + 'static,
+        for<'a> A::DriverData<'a>: Sync,
+        T: sleep::Ops<Adapter = A, DeviceType = D>,
+    {
+        Self {
+            raw: sleep::fill_ops::<T>(self.raw),
+            _p: PhantomData,
+        }
     }
 
     /// Provides a typed reference to this `dev_pm_ops` table.
