@@ -13,14 +13,14 @@ title = "MVP: White Keyboard Backlight"
 description = "Core LED, WMI, and DMI Rust abstractions plus the initial 5-step white keyboard backlight driver."
 
 [[features]]
+id = "wmi-pm"
+title = "WMI Suspend & Resume"
+description = "Upstream Rust runtime PM plus system sleep ops, WMI PM wiring, and restoring backlight on resume."
+
+[[features]]
 id = "wmi-hotkeys"
 title = "WMI Hotkey Input Events"
 description = "WMI event notifications, Rust input/sparse-keymap abstractions, and hotkey event emission."
-
-[[features]]
-id = "wmi-pm"
-title = "WMI Suspend & Resume"
-description = "WMI suspend/resume callbacks and restoring EC events and backlight on resume."
 
 [[features]]
 id = "acpi-ec"
@@ -29,8 +29,8 @@ description = "Rust ACPI device/DSM/notify abstractions and CLV0001 EC backend."
 
 [[features]]
 id = "acpi-pm"
-title = "Shared Power Management & ACPI Resume"
-description = "Shared Rust PM ops across WMI and platform drivers, plus ACPI EC resume restoration."
+title = "ACPI Resume"
+description = "ACPI EC state restoration on system resume."
 
 [[features]]
 id = "battery-thresholds"
@@ -129,6 +129,27 @@ version = 6
 6 = "20261124113555.2480381-1-beata.michalska@arm.com"
 
 [[series]]
+id = "rust-pm"
+feature = "wmi-pm"
+kind = "own"
+branch = "clevo/rust-pm"
+wip = true
+
+[[series]]
+id = "rust-wmi-pm"
+feature = "wmi-pm"
+kind = "own"
+branch = "clevo/rust-wmi-pm"
+wip = true
+
+[[series]]
+id = "clevo-wmi-resume"
+feature = "wmi-pm"
+kind = "own"
+branch = "clevo/clevo-wmi-resume"
+wip = true
+
+[[series]]
 id = "rust-wmi-events"
 feature = "wmi-hotkeys"
 kind = "own"
@@ -147,20 +168,6 @@ id = "clevo-wmi-hotkeys"
 feature = "wmi-hotkeys"
 kind = "own"
 branch = "clevo/clevo-wmi-hotkeys"
-wip = true
-
-[[series]]
-id = "rust-wmi-pm"
-feature = "wmi-pm"
-kind = "own"
-branch = "clevo/rust-wmi-pm"
-wip = true
-
-[[series]]
-id = "clevo-wmi-resume"
-feature = "wmi-pm"
-kind = "own"
-branch = "clevo/clevo-wmi-resume"
 wip = true
 
 [[series]]
