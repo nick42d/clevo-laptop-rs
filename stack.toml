@@ -118,6 +118,7 @@ id = "rust-runtime-pm"
 feature = "wmi-pm"
 kind = "lkml"
 branch = "lkml/rust-runtime-pm"
+wip = true
 from_lkml = true
 
 [series.lkml]
