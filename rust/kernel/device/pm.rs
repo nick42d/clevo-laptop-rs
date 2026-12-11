@@ -8,10 +8,10 @@ use crate::{
     bindings,
     bits::bit_u32,
     device::{
-        Device,
+        AsBusDevice,
         Bound,
         Core,
-        AsBusDevice, //
+        Device, //
     },
     driver,
     error::{
@@ -25,8 +25,8 @@ use crate::{
         AtomicFlag,
         AtomicType, //
     },
-    sync::Srcu,
-    sync::srcu::new_srcu, //
+    sync::srcu::new_srcu,
+    sync::Srcu, //
 };
 
 use core::{
@@ -74,7 +74,7 @@ impl From<Mode> for c_int {
 }
 
 /// Device's runtime power management status
-#[derive(Copy,Clone)]
+#[derive(Copy, Clone)]
 #[repr(i32)]
 pub enum RuntimePMState {
     /// The device is expected to be runtime active and in its normal operating state
@@ -150,20 +150,21 @@ impl<'a> ResumeScope<'a> {
             //  if ModeFlag::Async is set, -EINPROGRESS signals ongoing resume,
             //  with ModeFlag::Nowait -> ongoing suspend with delayed resume
             //  being queued
-            Err(e) if e == EINPROGRESS && mode.contains_any(ModeFlag::Async| ModeFlag::Nowait) => {}
+            Err(e) if e == EINPROGRESS && mode.contains_any(ModeFlag::Async | ModeFlag::Nowait) => {
+            }
             Err(e) => return Err(e),
         }
 
         Ok(Self(Scope::<Resume> {
-                dev,
-                mode,
-                _tag: PhantomData,
+            dev,
+            mode,
+            _tag: PhantomData,
         }))
     }
 
     fn release_inner(&self) -> Result {
         if !cfg!(CONFIG_PM) {
-            return Ok(())
+            return Ok(());
         }
 
         let mode = self.0.mode;
@@ -206,7 +207,8 @@ impl<'a> AwakeScope<'a> {
             Ok(()) => {}
             // For async/nowait requests, `EINPROGRESS` means the resume is
             // either in flight or pending.
-            Err(e) if e == EINPROGRESS && mode.contains_any(ModeFlag::Async | ModeFlag::Nowait) => {}
+            Err(e) if e == EINPROGRESS && mode.contains_any(ModeFlag::Async | ModeFlag::Nowait) => {
+            }
             Err(e) => {
                 Request::put_noidle(dev);
                 return Err(e);
@@ -222,7 +224,7 @@ impl<'a> AwakeScope<'a> {
 
     fn release_inner(&self) -> Result {
         if !cfg!(CONFIG_PM) {
-            return Ok(())
+            return Ok(());
         }
 
         let mode = self.0.mode;
@@ -420,18 +422,20 @@ impl Request {
 unsafe fn with_registration_data<T, F>(dev: *mut bindings::device, cb: F) -> Result
 where
     T: PMOps,
-    F: for <'a>FnOnce(
+    F: for<'a> FnOnce(
         &'a <T as PMOps>::DeviceType,
         &'a <T as PMOps>::RegistrationData<'a>,
-        RuntimeStatePayload<T::ActivePayload<'a>, T::SuspendedPayload<'a>>
-     ) -> PMCallbackResult<RuntimeStatePayload<T::ActivePayload<'a>, T::SuspendedPayload<'a>>,
-                           RuntimeStatePayload<T::ActivePayload<'a>, T::SuspendedPayload<'a>>>,
+        RuntimeStatePayload<T::ActivePayload<'a>, T::SuspendedPayload<'a>>,
+    ) -> PMCallbackResult<
+        RuntimeStatePayload<T::ActivePayload<'a>, T::SuspendedPayload<'a>>,
+        RuntimeStatePayload<T::ActivePayload<'a>, T::SuspendedPayload<'a>>,
+    >,
 {
     // SAFETY: `dev` is provided by the PM core and remains valid
     // for the duration of the callback.
     let dev: &Device = unsafe { Device::from_raw(dev) };
     // SAFETY: The runtime PM callback can only be triggered for a bound device.
-    let dev: &Device<Bound> =  unsafe { dev.as_bound() };
+    let dev: &Device<Bound> = unsafe { dev.as_bound() };
     let pm_dev: &T::DeviceType =
         // SAFETY: The generated `dev_pm_ops` for `T` is installed on devices whose
         // bus-specific type is `T::DeviceType`. Therefore the base `Device<Bound>`
@@ -459,8 +463,8 @@ where
     let payload = unsafe { ManuallyDrop::take(slot) };
 
     let (next, result) = match cb(pm_dev, &reg_data.data, payload) {
-                Ok(next) => (next, Ok(())),
-                Err((current, err)) => (current, Err(err)),
+        Ok(next) => (next, Ok(())),
+        Err((current, err)) => (current, Err(err)),
     };
 
     *slot = ManuallyDrop::new(next);
@@ -483,16 +487,13 @@ where
     // valid for this call and has PM registration data created for `T`.
     // These are the preconditions of `with_registration_data`.
     unsafe {
-        with_registration_data::<T, _>(dev,
-            |pm_dev, data, payload| {
-                match payload {
-                    RuntimeStatePayload::Suspended(payload_data) => {
-                        T::runtime_resume(pm_dev, data, payload_data)
-                            .map(RuntimeStatePayload::Active)
-                            .map_err(|(prev, err)| (RuntimeStatePayload::Suspended(prev), err))
-                    },
-                    other => Err((other, EINVAL)),
-                }
+        with_registration_data::<T, _>(dev, |pm_dev, data, payload| match payload {
+            RuntimeStatePayload::Suspended(payload_data) => {
+                T::runtime_resume(pm_dev, data, payload_data)
+                    .map(RuntimeStatePayload::Active)
+                    .map_err(|(prev, err)| (RuntimeStatePayload::Suspended(prev), err))
+            }
+            other => Err((other, EINVAL)),
         })
         .map(|()| 0)
         .unwrap_or_else(|e| e.to_errno())
@@ -514,16 +515,13 @@ where
     // valid for this call and has PM registration data created for `T`.
     // These are the preconditions of `with_registration_data`.
     unsafe {
-        with_registration_data::<T, _>(dev,
-            |pm_dev, data, payload| {
-                match payload {
-                    RuntimeStatePayload::Active(payload_data) => {
-                        T::runtime_suspend(pm_dev, data, payload_data)
-                            .map(RuntimeStatePayload::Suspended)
-                            .map_err(|(prev, err)| (RuntimeStatePayload::Active(prev), err))
-                    },
-                    other => Err((other, EINVAL)),
-                }
+        with_registration_data::<T, _>(dev, |pm_dev, data, payload| match payload {
+            RuntimeStatePayload::Active(payload_data) => {
+                T::runtime_suspend(pm_dev, data, payload_data)
+                    .map(RuntimeStatePayload::Suspended)
+                    .map_err(|(prev, err)| (RuntimeStatePayload::Active(prev), err))
+            }
+            other => Err((other, EINVAL)),
         })
         .map(|()| 0)
         .unwrap_or_else(|e| e.to_errno())
@@ -691,13 +689,15 @@ pub enum RuntimeStatePayload<Active, Suspended> {
 }
 
 #[cfg_attr(not(CONFIG_PM), allow(unused))]
-struct Payload<'a, T:PMOps> {
+struct Payload<'a, T: PMOps> {
     in_flight: AtomicFlag,
-    inner: UnsafeCell<ManuallyDrop<RuntimeStatePayload<T::ActivePayload<'a>, T::SuspendedPayload<'a>>>>,
+    inner: UnsafeCell<
+        ManuallyDrop<RuntimeStatePayload<T::ActivePayload<'a>, T::SuspendedPayload<'a>>>,
+    >,
 }
 
 #[cfg_attr(not(CONFIG_PM), allow(unused))]
-impl<'a, T:PMOps> Payload<'a, T> {
+impl<'a, T: PMOps> Payload<'a, T> {
     /// Attempts to acquire exclusive access to the runtime PM payload.
     ///
     /// Returns `EBUSY` if another runtime PM callback is already transitioning the
@@ -712,7 +712,7 @@ impl<'a, T:PMOps> Payload<'a, T> {
     }
 }
 
-impl<T:PMOps> Drop for Payload<'_, T> {
+impl<T: PMOps> Drop for Payload<'_, T> {
     fn drop(&mut self) {
         // SAFETY: teardown drained PM callbacks and the slot holds a `P`
         unsafe {
@@ -724,7 +724,7 @@ impl<T:PMOps> Drop for Payload<'_, T> {
 // SAFETY: Although Payload's `inner` is an `UnsafeCell`, it is only accessed
 // after `in_flight` has been acquired. The AtomicFlag flag serializes all mutable
 // access to the payload, and `PayloadGuard` clears the flag when the access ends.
-unsafe impl<T:PMOps> Sync for Payload<'_, T> {}
+unsafe impl<T: PMOps> Sync for Payload<'_, T> {}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(i32)]
@@ -810,17 +810,18 @@ impl<'r, 'a, T: PMOps> PMContext<'r, 'a, T> {
     pub(crate) const PM_OPS: bindings::dev_pm_ops = PMOPS_NONE;
 
     #[inline]
-    fn state_transition(&self, expected: PMContextState, new: PMContextState) -> Result
-    {
-        self.inner.state.cmpxchg(expected, new, ordering::Full)
-        .map(|_| ())
-        .map_err(|actual| match (expected, actual) {
-            (_, PMContextState::Closing) => ENODEV,
-            (PMContextState::Disabled, PMContextState::Disabling)
-            | (PMContextState::Enabled, PMContextState::Enabling) => EBUSY,
-            _ => EINVAL,
-        })
-   }
+    fn state_transition(&self, expected: PMContextState, new: PMContextState) -> Result {
+        self.inner
+            .state
+            .cmpxchg(expected, new, ordering::Full)
+            .map(|_| ())
+            .map_err(|actual| match (expected, actual) {
+                (_, PMContextState::Closing) => ENODEV,
+                (PMContextState::Disabled, PMContextState::Disabling)
+                | (PMContextState::Enabled, PMContextState::Enabling) => EBUSY,
+                _ => EINVAL,
+            })
+    }
 
     /// Enable runtime PM
     pub fn enable(&self, state: RuntimePMState) -> Result {
@@ -829,45 +830,34 @@ impl<'r, 'a, T: PMOps> PMContext<'r, 'a, T> {
         Self::apply_config(self.inner.dev, &self.inner.configs);
 
         match state {
-                RuntimePMState::Active => Request::mark_active(self.inner.dev),
-                RuntimePMState::Suspended => Request::mark_suspended(self.inner.dev),
+            RuntimePMState::Active => Request::mark_active(self.inner.dev),
+            RuntimePMState::Suspended => Request::mark_suspended(self.inner.dev),
         }
         .inspect_err(|_| {
             Self::reset_config(self.inner.dev, &self.inner.configs);
-            let _ = self.state_transition(
-                    PMContextState::Enabling,
-                    PMContextState::Disabled,
-                );
+            let _ = self.state_transition(PMContextState::Enabling, PMContextState::Disabled);
         })?;
 
         Request::runtime_enable(self.inner.dev);
-        self.state_transition(
-                PMContextState::Enabling,
-                PMContextState::Enabled,
-        ).inspect_err(|e| {
-            if *e == ENODEV {
-                Request::runtime_disable(self.inner.dev);
-                Self::reset_config(self.inner.dev, &self.inner.configs);
-            }
-        })?;
+        self.state_transition(PMContextState::Enabling, PMContextState::Enabled)
+            .inspect_err(|e| {
+                if *e == ENODEV {
+                    Request::runtime_disable(self.inner.dev);
+                    Self::reset_config(self.inner.dev, &self.inner.configs);
+                }
+            })?;
         Ok(())
     }
 
     /// Disable runtime PM
     pub fn disable(&self) -> Result {
         let _transition_guard = self.inner.guard.read_lock();
-        self.state_transition(
-                PMContextState::Enabled,
-                PMContextState::Disabling,
-        )?;
+        self.state_transition(PMContextState::Enabled, PMContextState::Disabling)?;
 
         Request::runtime_disable(self.inner.dev);
         Self::reset_config(self.inner.dev, &self.inner.configs);
 
-        let _  = self.state_transition(
-             PMContextState::Disabling,
-             PMContextState::Disabled
-        );
+        let _ = self.state_transition(PMContextState::Disabling, PMContextState::Disabled);
         Ok(())
     }
 
@@ -911,7 +901,7 @@ impl<'r, 'a, T: PMOps> PMContext<'r, 'a, T> {
 
     /// Runs a closure while holding a `ResumeScope`.
     pub fn with_resume<R>(&self, profile: PMProfile, f: impl FnOnce() -> Result<R>) -> Result<R> {
-        if profile.0.contains_any(ModeFlag::Async| ModeFlag::Nowait) {
+        if profile.0.contains_any(ModeFlag::Async | ModeFlag::Nowait) {
             return Err(EINVAL);
         }
         let _scope = self.resume(profile)?;
@@ -972,17 +962,21 @@ impl<'r, 'a, T: PMOps> PMContext<'r, 'a, T> {
 
     fn reset_config(dev: &Device<Bound>, opts: &[PMConfig]) {
         if opts.iter().any(|opt| {
-            matches!(opt, PMConfig::AutoSuspend(_) | PMConfig::AutoSuspendDelay(_))
+            matches!(
+                opt,
+                PMConfig::AutoSuspend(_) | PMConfig::AutoSuspendDelay(_)
+            )
         }) {
-             // SAFETY: `dev` remains bound and valid for this call
-             unsafe { bindings::__pm_runtime_use_autosuspend(dev.as_raw(), false) };
+            // SAFETY: `dev` remains bound and valid for this call
+            unsafe { bindings::__pm_runtime_use_autosuspend(dev.as_raw(), false) };
         }
 
-        if opts.iter().any(|opt| {
-            matches!(opt, PMConfig::IgnoreChildren(_))
-        }) {
-             // SAFETY: `dev` remains bound and valid for this call
-             unsafe { bindings::pm_suspend_ignore_children(dev.as_raw(), false) };
+        if opts
+            .iter()
+            .any(|opt| matches!(opt, PMConfig::IgnoreChildren(_)))
+        {
+            // SAFETY: `dev` remains bound and valid for this call
+            unsafe { bindings::pm_suspend_ignore_children(dev.as_raw(), false) };
         }
     }
 
@@ -1070,9 +1064,9 @@ struct RegistrationData<'a, T: PMOps> {
 #[pin_data(PinnedDrop)]
 pub struct Registration<'a, T>
 where
-    T:PMOps,
+    T: PMOps,
 {
-    ctx: PMContext<'inner, 'a,  T>,
+    ctx: PMContext<'inner, 'a, T>,
     #[pin]
     inner: PMContextInner<'a, T>,
     #[pin]
@@ -1105,55 +1099,57 @@ impl<'a, T: PMOps> Registration<'a, T> {
     where
         Error: From<E>,
     {
-         let dev: &'a Device<Bound> = dev;
+        let dev: &'a Device<Bound> = dev;
 
-       try_pin_init!(Self {
-           _: {
-               // SAFETY: For the duration of this call, `dev` is a valid `Device<Core>`,
-               // and so is its raw `struct device` pointer.
-               let pm =  unsafe { (*(*dev.as_raw()).driver).pm };
-               if  pm != ops.as_raw() && (cfg!(CONFIG_PM) || !pm.is_null()) {
-                   return Err(EINVAL);
-               }
-               // SAFETY: Construction has exclusive access to this slot.
-               if !unsafe {
-                    (*(*dev.as_raw()).p).rust.pm_registration_data
-               }.is_null() {
-                   return Err(EBUSY);
-               }
-           },
-           inner <- try_pin_init!(PMContextInner {
-               dev,
-               state: Atomic::new(PMContextState::Disabled),
-               guard <- new_srcu!("rpm"),
-               profiles: profiles.unwrap_or_default(),
-               configs: configs.unwrap_or_default(),
-               _marker: PhantomData,
-           }),
-           ctx : PMContext { inner: inner.get_ref(), },
-           data <- try_pin_init!(RegistrationData {
-                data <- data,
-                payload: Payload {in_flight: AtomicFlag::new(false), inner: UnsafeCell::new(ManuallyDrop::new(initial_payload))},
-                _marker: PhantomData
-            }? E),
+        try_pin_init!(Self {
             _: {
-                let ptr: NonNull<RegistrationData<'a, T>> =
-                    NonNull::from(data.as_ref().get_ref());
-                // SAFETY: The device is not yet registered, and neither is
-                // the runtime pm beingenabled - as such, there is no
-                // cuncurency here
-                unsafe {
-                    (*(*dev.as_raw()).p).rust.pm_registration_data =
-                        ptr.cast::<core::ffi::c_void>().as_ptr();
-                };
+                // SAFETY: For the duration of this call, `dev` is a valid `Device<Core>`,
+                // and so is its raw `struct device` pointer.
+                let pm =  unsafe { (*(*dev.as_raw()).driver).pm };
+                if  pm != ops.as_raw() && (cfg!(CONFIG_PM) || !pm.is_null()) {
+                    return Err(EINVAL);
+                }
+                // SAFETY: Construction has exclusive access to this slot.
+                if !unsafe {
+                     (*(*dev.as_raw()).p).rust.pm_registration_data
+                }.is_null() {
+                    return Err(EBUSY);
+                }
+            },
+            inner <- try_pin_init!(PMContextInner {
+                dev,
+                state: Atomic::new(PMContextState::Disabled),
+                guard <- new_srcu!("rpm"),
+                profiles: profiles.unwrap_or_default(),
+                configs: configs.unwrap_or_default(),
+                _marker: PhantomData,
+            }),
+            ctx : PMContext { inner: inner.get_ref(), },
+            data <- try_pin_init!(RegistrationData {
+                 data <- data,
+                 payload: Payload {
+                     in_flight: AtomicFlag::new(false),
+                     inner: UnsafeCell::new(ManuallyDrop::new(initial_payload))
+                 },
+                 _marker: PhantomData
+             }? E),
+             _: {
+                 let ptr: NonNull<RegistrationData<'a, T>> =
+                     NonNull::from(data.as_ref().get_ref());
+                 // SAFETY: The device is not yet registered, and neither is
+                 // the runtime pm beingenabled - as such, there is no
+                 // cuncurency here
+                 unsafe {
+                     (*(*dev.as_raw()).p).rust.pm_registration_data =
+                         ptr.cast::<core::ffi::c_void>().as_ptr();
+                 };
 
-            }
-       })
-
-   }
+             }
+        })
+    }
     /// Returns the runtime PM context associated with this registration.
-    pub fn get_ctx(&self) -> PMContext<'_, 'a,  T> {
-        PMContext{ inner: &self.inner }
+    pub fn get_ctx(&self) -> PMContext<'_, 'a, T> {
+        PMContext { inner: &self.inner }
     }
 }
 
@@ -1166,7 +1162,10 @@ impl<'a, T: PMOps> PinnedDrop for Registration<'a, T> {
         // is removed below.
         // Furthermore, prevent any stale `PMContext`s from re-enabling runtime
         // PM after teardown starts.
-        let prev = self.inner.state.xchg(PMContextState::Closing, ordering::Full);
+        let prev = self
+            .inner
+            .state
+            .xchg(PMContextState::Closing, ordering::Full);
 
         self.inner.guard.synchronize();
 
