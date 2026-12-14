@@ -610,9 +610,12 @@ pub type PmOps<T> = pm::DeviceOps<Adapter<T>, Device<device::Bound>>;
 pub const fn pm_ops<T>() -> PmOps<T>
 where
     T: Driver
-        + pm::PMOps<Adapter = Adapter<T>, DeviceType = crate::platform::Device<device::Bound>>,
+        + pm::runtime::Ops<
+            Adapter = Adapter<T>,
+            DeviceType = crate::platform::Device<device::Bound>,
+        >,
 {
     // SAFETY: `Adapter<T>` is the platform bus adapter for `T`, and the
     // bound above forces PM callbacks to receive a platform bound device.
-    unsafe { pm::DeviceOps::new_runtime_unchecked::<T>(pm::PMContext::<T>::PM_OPS) }
+    unsafe { pm::DeviceOps::new_runtime_unchecked::<T>(pm::runtime::Context::<T>::PM_OPS) }
 }

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0 or MIT
 
 use kernel::{
-    device::pm::PMProfile,
+    device::pm::runtime::Profile as PMProfile,
     drm::{
         self,
         Registered, //

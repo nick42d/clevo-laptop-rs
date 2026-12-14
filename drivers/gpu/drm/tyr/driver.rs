@@ -10,9 +10,12 @@ use kernel::{
         Core,
         Device,
         DeviceContext,
-        pm:: {
+        pm::{
             self,
-            *,
+            runtime::{
+                self,
+                *,
+            },
         }, //
     },
     dma::{
@@ -74,10 +77,10 @@ pub(crate) struct TyrPlatformDriverData<'bound> {
     #[uses('pm: invariant, 'hw)]
     _reg: drm::Registration<'pm, TyrDrmDriver>,
     // This needs to be dropped after drm::Registration as that one
-    // borrows PMContext.
+    // borrows runtime::Context.
     #[pin]
     #[uses('hw: invariant)]
-    pub(crate) pm: pm::Registration<'hw, TyrPlatformDriver>,
+    pub(crate) pm: pm::runtime::Registration<'hw, TyrPlatformDriver>,
     #[pin]
     hw: TyrHW<'bound>,
 }
@@ -105,7 +108,7 @@ where
     pub(crate) pdev: &'drm platform::Device<Bound>,
 
     /// Runtime PM context owned by the PM Registration
-    pub(crate) pm: PMContext<'drm, 'drm, TyrPlatformDriver>,
+    pub(crate) pm: runtime::Context<'drm, 'drm, TyrPlatformDriver>,
     #[uses('bound: invariant)]
     pub(crate) hw: &'drm TyrHW<'bound>,
 }
@@ -137,7 +140,7 @@ impl platform::Driver for TyrPlatformDriver {
     type IdInfo = ();
     type Data<'bound> = TyrPlatformDriverData<'bound>;
     const OF_ID_TABLE: Option<of::IdTable<Self::IdInfo>> = Some(&OF_TABLE);
-    const DEV_PM_OPS: Option<pm::OpsRef<Self>> = Some(TYR_PM_OPS.pm_ops());
+    const DEV_PM_OPS: Option<pm::runtime::OpsRef<Self>> = Some(TYR_PM_OPS.pm_ops());
 
     fn probe<'bound>(
         pdev: &'bound platform::Device<Core<'_>>,
@@ -167,9 +170,9 @@ impl platform::Driver for TyrPlatformDriver {
                 },
             };
 
-            let mut pm_configs = KVec::<PMConfig>::with_capacity(2, GFP_KERNEL)?;
-            pm_configs.push(PMConfig::AutoSuspend(true), GFP_KERNEL)?;
-            pm_configs.push(PMConfig::AutoSuspendDelay(300), GFP_KERNEL)?;
+            let mut pm_configs = KVec::<runtime::Config>::with_capacity(2, GFP_KERNEL)?;
+            pm_configs.push(runtime::Config::AutoSuspend(true), GFP_KERNEL)?;
+            pm_configs.push(runtime::Config::AutoSuspendDelay(300), GFP_KERNEL)?;
 
             let request = pdev.io_request_by_index(0).ok_or(ENODEV)?;
 
@@ -214,13 +217,13 @@ impl platform::Driver for TyrPlatformDriver {
                 pm <- {
                     // SAFETY: `pm` is owned by the driver data and remains accounted for
                     unsafe {
-                        pm::Registration::new(
+                        pm::runtime::Registration::new(
                             pdev.as_ref(),
                             &TYR_PM_OPS,
                             None,
                             Some(pm_configs),
                             pin_init!(TyrPMRegistrationData{hw: hw.get_ref()}),
-                            pm::RuntimeStatePayload::Active(runtime_payload)
+                            pm::runtime::StatePayload::Active(runtime_payload)
                         )
                     }
                 },
@@ -241,7 +244,7 @@ impl platform::Driver for TyrPlatformDriver {
                 },
 
                 _: {
-                    pm.get_ctx().enable(RuntimePMState::Active)?;
+                    pm.get_ctx().enable(runtime::State::Active)?;
                     dev_dbg!(pdev, "Tyr initialized correctly.");
                 },
             }))
@@ -307,7 +310,7 @@ pub(crate) struct TyrRuntimePMPayload {
 static TYR_PM_OPS: platform::PmOps<TyrPlatformDriver> = platform::pm_ops();
 
 #[vtable]
-impl PMOps for TyrPlatformDriver {
+impl runtime::Ops for TyrPlatformDriver {
     type Adapter = platform::Adapter<TyrPlatformDriver>;
     type DeviceType = platform::Device<kernel::device::Bound>;
     type RegistrationData<'a> = TyrPMRegistrationData<'a>;
