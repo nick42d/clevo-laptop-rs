@@ -599,17 +599,20 @@ unsafe impl Sync for Device {}
 // `Bound` is a zero-sized type-state marker that does not affect thread safety.
 unsafe impl Sync for Device<device::Bound> {}
 
+/// Typed [`pm::DeviceOps`] for a platform driver `T`.
+pub type PmOps<T> = pm::DeviceOps<Adapter<T>, Device<device::Bound>>;
+
 /// Creates a platform driver's runtime PM callbacks for `T`.
 ///
 /// This constructor is available only when `T` is a platform driver and
 /// its runtime PM callbacks accept a bound platform device.
 #[inline]
-pub const fn pm_ops<T>() -> pm::Ops<T>
+pub const fn pm_ops<T>() -> PmOps<T>
 where
     T: Driver
         + pm::PMOps<Adapter = Adapter<T>, DeviceType = crate::platform::Device<device::Bound>>,
 {
     // SAFETY: `Adapter<T>` is the platform bus adapter for `T`, and the
     // bound above forces PM callbacks to receive a platform bound device.
-    unsafe { pm::Ops::new_unchecked(pm::PMContext::<T>::PM_OPS) }
+    unsafe { pm::DeviceOps::new_runtime_unchecked::<T>(pm::PMContext::<T>::PM_OPS) }
 }

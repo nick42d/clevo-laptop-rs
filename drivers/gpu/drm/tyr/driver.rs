@@ -304,7 +304,7 @@ pub(crate) struct TyrRuntimePMPayload {
     _regulators: Regulators,
 }
 
-static TYR_PM_OPS: pm::Ops<TyrPlatformDriver> = platform::pm_ops();
+static TYR_PM_OPS: platform::PmOps<TyrPlatformDriver> = platform::pm_ops();
 
 #[vtable]
 impl PMOps for TyrPlatformDriver {

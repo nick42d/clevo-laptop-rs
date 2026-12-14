@@ -566,50 +566,66 @@ impl<A> AdapterOpsRef<'_, A> {
     }
 }
 
-/// Runtime PM ops for a driver.
+/// Device PM ops table typed by bus adapter `A` and bound device type `D`.
 ///
 /// Intended to be constructed by bus-specific helpers, allowing
 /// the bus to ensure that the callback device type matches the device
 /// supplied by the C driver core.
-pub struct Ops<T: PMOps> {
+pub struct DeviceOps<A, D> {
     raw: bindings::dev_pm_ops,
-    _p: PhantomData<fn() -> T>,
+    _p: PhantomData<fn() -> (*const A, *const D)>,
 }
 
-impl<T: PMOps> Ops<T> {
-    /// Creates a typed runtime PM ops.
+// SAFETY: `DeviceOps` wraps an immutable `dev_pm_ops` table of C function pointers and never
+// mutates or aliases Rust-owned state, so sharing references across threads is safe.
+unsafe impl<A, D> Sync for DeviceOps<A, D> {}
+
+impl<A, D> DeviceOps<A, D> {
+    /// Creates a typed `dev_pm_ops` table.
     ///
     /// # Safety
     ///
-    /// The caller must guarantee that `T::Adapter` is the bus adapter that
-    /// will install this ops into the C driver object for `T`, and
-    /// that `T::DeviceType` is the bus device type corresponding to
-    /// that adapter. Safe bus-specific constructors should wrap this
-    /// function with those bounds.
+    /// The caller must guarantee that `A` is the bus adapter that will install
+    /// this table into the C driver object, and that `D` is the bound bus device
+    /// type corresponding to that adapter.
     pub(crate) const unsafe fn new_unchecked(raw: bindings::dev_pm_ops) -> Self {
-        const_assert!(
-            T::HAS_RUNTIME_RESUME == T::HAS_RUNTIME_SUSPEND,
-            "runtime suspend and resume callbacks should be implemented together"
-        );
         Self {
             raw,
             _p: PhantomData,
         }
     }
 
-    /// Provides a typed reference to this runtime PM ops
+    /// Creates a typed `dev_pm_ops` table for a [`PMOps`] implementation.
+    ///
+    /// # Safety
+    ///
+    /// Same preconditions as [`Self::new_unchecked`].
+    pub(crate) const unsafe fn new_runtime_unchecked<
+        T: PMOps<Adapter = A, DeviceType = D>,
+    >(
+        raw: bindings::dev_pm_ops,
+    ) -> Self {
+        const_assert!(
+            T::HAS_RUNTIME_RESUME == T::HAS_RUNTIME_SUSPEND,
+            "runtime suspend and resume callbacks should be implemented together"
+        );
+        // SAFETY: Same preconditions as `Self::new_unchecked`.
+        unsafe { Self::new_unchecked(raw) }
+    }
+
+    /// Provides a typed reference to this `dev_pm_ops` table.
     ///
     /// Bus registration code uses the returned value to install
     /// the ops into the corresponding C driver object.
-    /// The returned reference is tied to `T::Adapter`.
-    pub const fn pm_ops(&'static self) -> OpsRef<T> {
+    /// The returned reference is tied to `A`.
+    pub const fn pm_ops(&'static self) -> AdapterOpsRef<'static, A> {
         AdapterOpsRef {
             ops: &self.raw,
             _p: PhantomData,
         }
     }
 
-    /// Returns the raw C runtime PM operations table.
+    /// Returns the raw C PM operations table.
     #[inline]
     pub const fn as_raw(&'static self) -> *const bindings::dev_pm_ops {
         &self.raw
@@ -1090,7 +1106,7 @@ impl<'a, T: PMOps> Registration<'a, T> {
     ///
     pub unsafe fn new<E>(
         dev: &'a Device<Core<'_>>,
-        ops: &'static Ops<T>,
+        ops: &'static DeviceOps<T::Adapter, T::DeviceType>,
         profiles: Option<KVec<PMProfile>>,
         configs: Option<KVec<PMConfig>>,
         data: impl PinInit<<T as PMOps>::RegistrationData<'a>, E> + 'a,
